@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 )
 
@@ -22,6 +23,16 @@ type MigrateResult struct {
 // If the destination already exists in the vault, confirmOverwrite is called to decide
 // whether to replace it (true) or skip migration (false).
 func (v *Vault) Migrate(srcDir, source, name string, confirmOverwrite func(ref string) (bool, error)) (*MigrateResult, error) {
+	if err := validateVaultSegment(source); err != nil {
+		return nil, fmt.Errorf("invalid source %q: %w", source, err)
+	}
+	if err := validateVaultSegment(name); err != nil {
+		return nil, fmt.Errorf("invalid skill name %q: %w", name, err)
+	}
+	if isSameOrWithin(srcDir, v.Root) {
+		return nil, fmt.Errorf("refusing to migrate %s: source is already inside vault %s", srcDir, v.Root)
+	}
+
 	ref := source + "/" + name
 	dstDir := filepath.Join(v.Root, source, name)
 
@@ -34,7 +45,8 @@ func (v *Vault) Migrate(srcDir, source, name string, confirmOverwrite func(ref s
 		},
 	}
 
-	if _, err := os.Stat(dstDir); err == nil {
+	var backupParent, backupPath string
+	if _, err := os.Lstat(dstDir); err == nil {
 		overwrite := false
 		if confirmOverwrite != nil {
 			ok, err := confirmOverwrite(ref)
@@ -47,8 +59,14 @@ func (v *Vault) Migrate(srcDir, source, name string, confirmOverwrite func(ref s
 			res.Skipped = true
 			return res, nil
 		}
-		if err := os.RemoveAll(dstDir); err != nil {
-			return nil, fmt.Errorf("removing existing vault skill %s: %w", dstDir, err)
+		backupParent, err = os.MkdirTemp(filepath.Dir(dstDir), ".skl-backup-*")
+		if err != nil {
+			return nil, fmt.Errorf("creating backup dir for %s: %w", dstDir, err)
+		}
+		backupPath = filepath.Join(backupParent, name)
+		if err := os.Rename(dstDir, backupPath); err != nil {
+			_ = os.RemoveAll(backupParent)
+			return nil, fmt.Errorf("backing up existing vault skill %s: %w", dstDir, err)
 		}
 		res.Overwritten = true
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -56,11 +74,17 @@ func (v *Vault) Migrate(srcDir, source, name string, confirmOverwrite func(ref s
 	}
 
 	if err := os.MkdirAll(filepath.Dir(dstDir), 0o755); err != nil {
+		restoreBackup(backupPath, dstDir, backupParent)
 		return nil, fmt.Errorf("creating source directory for %s: %w", dstDir, err)
 	}
 
 	if err := moveDir(srcDir, dstDir); err != nil {
+		restoreBackup(backupPath, dstDir, backupParent)
 		return nil, fmt.Errorf("moving %s to %s: %w", srcDir, dstDir, err)
+	}
+
+	if backupParent != "" {
+		_ = os.RemoveAll(backupParent)
 	}
 
 	nestedGit := filepath.Join(dstDir, ".git")
@@ -74,6 +98,45 @@ func (v *Vault) Migrate(srcDir, source, name string, confirmOverwrite func(ref s
 	return res, nil
 }
 
+func restoreBackup(backupPath, dstDir, backupParent string) {
+	if backupPath == "" {
+		return
+	}
+	_ = os.Rename(backupPath, dstDir)
+	_ = os.RemoveAll(backupParent)
+}
+
+func validateVaultSegment(seg string) error {
+	if seg == "" || seg == "." || seg == ".." || strings.HasPrefix(seg, ".") {
+		return fmt.Errorf("segment %q must not be empty or dot-prefixed", seg)
+	}
+	if strings.ContainsAny(seg, `/\`) {
+		return fmt.Errorf("segment %q must not contain path separators", seg)
+	}
+	return nil
+}
+
+func isSameOrWithin(candidate, root string) bool {
+	canonRoot := canonicalPath(root)
+	canonCand := canonicalPath(candidate)
+	rel, err := filepath.Rel(canonRoot, canonCand)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+func canonicalPath(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return filepath.Clean(p)
+	}
+	if evaled, err := filepath.EvalSymlinks(abs); err == nil {
+		return evaled
+	}
+	return abs
+}
+
 func moveDir(src, dst string) error {
 	err := os.Rename(src, dst)
 	if err == nil {
@@ -83,6 +146,7 @@ func moveDir(src, dst string) error {
 		return err
 	}
 	if err := copyDir(src, dst); err != nil {
+		_ = os.RemoveAll(dst)
 		return err
 	}
 	return os.RemoveAll(src)

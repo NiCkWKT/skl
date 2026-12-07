@@ -5,6 +5,7 @@ import (
 	"os"
 
 	"github.com/nickwkt/skl/config"
+	"github.com/nickwkt/skl/vault"
 	"github.com/spf13/cobra"
 )
 
@@ -17,6 +18,26 @@ func (o *appOptions) resolvedConfigPath() (string, error) {
 		return config.ExpandPath(o.configPath)
 	}
 	return config.DefaultPath()
+}
+
+func openWorkspace(opts *appOptions) (cfgPath string, cfg *config.Config, v *vault.Vault, err error) {
+	cfgPath, err = opts.resolvedConfigPath()
+	if err != nil {
+		return "", nil, nil, err
+	}
+	cfg, err = config.Load(cfgPath)
+	if err != nil {
+		return "", nil, nil, fmt.Errorf("loading config (run 'skl init' first): %w", err)
+	}
+	vaultPath, err := cfg.ResolvedVaultPath()
+	if err != nil {
+		return "", nil, nil, err
+	}
+	v, err = vault.Open(vaultPath)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	return cfgPath, cfg, v, nil
 }
 
 func newRootCmd() *cobra.Command {

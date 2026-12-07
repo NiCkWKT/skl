@@ -7,6 +7,7 @@ import (
 	"io"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -75,9 +76,18 @@ func runInit(in io.Reader, out io.Writer, opts *appOptions, vaultFlag string) er
 	}
 
 	targets := config.DefaultTargets()
+	if existingCfg, loadErr := config.Load(cfgPath); loadErr == nil {
+		maps.Copy(targets, existingCfg.Targets)
+	}
+
+	savedVaultPath := rawVault
+	if rawVault != "~" && !strings.HasPrefix(rawVault, "~/") && !filepath.IsAbs(rawVault) {
+		savedVaultPath = v.Root
+	}
+
 	cfg := &config.Config{
 		Version:   config.CurrentVersion,
-		VaultPath: rawVault,
+		VaultPath: savedVaultPath,
 		Targets:   targets,
 	}
 	if err := config.Save(cfgPath, cfg); err != nil {

@@ -26,7 +26,7 @@ func newPickCmd(opts *appOptions) *cobra.Command {
 		Use:   "pick",
 		Short: "Interactively select skills to mount into an agent or local project",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if !isTerminal(os.Stdout) {
+			if !isTerminal(os.Stdin) || !isTerminal(os.Stdout) {
 				return errors.New("skl pick requires an interactive terminal (TTY)")
 			}
 			cwd, err := os.Getwd()
@@ -44,20 +44,7 @@ func newPickCmd(opts *appOptions) *cobra.Command {
 type pickerRunner func(tui.Options) (tui.Result, error)
 
 func runPick(out io.Writer, opts *appOptions, cwd, targetFlag string, localMode bool, runUI pickerRunner) error {
-	cfgPath, err := opts.resolvedConfigPath()
-	if err != nil {
-		return err
-	}
-	cfg, err := config.Load(cfgPath)
-	if err != nil {
-		return fmt.Errorf("loading config (run 'skl init' first): %w", err)
-	}
-
-	vaultPath, err := cfg.ResolvedVaultPath()
-	if err != nil {
-		return err
-	}
-	v, err := vault.Open(vaultPath)
+	_, cfg, v, err := openWorkspace(opts)
 	if err != nil {
 		return err
 	}
@@ -129,24 +116,15 @@ func buildTargetOptions(cfg *config.Config, v *vault.Vault, m *manifest.Manifest
 		return nil, fmt.Errorf("unknown --local target %q (supported: agents, claude)", targetFlag)
 	}
 
+	var targetNames []string
 	if targetFlag != "" {
-		targetDir, err := cfg.ResolvedTargetPath(targetFlag)
-		if err != nil {
-			return nil, err
-		}
-		pre, err := m.Targets[targetFlag].ResolvedEntries()
-		if err != nil {
-			return nil, fmt.Errorf("target %q: %w", targetFlag, err)
-		}
-		return []tui.TargetOption{{
-			Name:        targetFlag,
-			Path:        targetDir,
-			Preselected: pre,
-		}}, nil
+		targetNames = []string{targetFlag}
+	} else {
+		targetNames = slices.Sorted(maps.Keys(cfg.Targets))
 	}
 
-	var opts []tui.TargetOption
-	for _, name := range slices.Sorted(maps.Keys(cfg.Targets)) {
+	opts := make([]tui.TargetOption, 0, len(targetNames))
+	for _, name := range targetNames {
 		targetDir, err := cfg.ResolvedTargetPath(name)
 		if err != nil {
 			return nil, err
@@ -168,14 +146,18 @@ func buildTargetOptions(cfg *config.Config, v *vault.Vault, m *manifest.Manifest
 }
 
 func applyPickResult(out io.Writer, v *vault.Vault, m *manifest.Manifest, cwd string, localMode bool, res tui.Result) error {
+	if !localMode {
+		if err := m.SetTarget(res.Target.Name, res.Entries); err != nil {
+			return err
+		}
+	}
+
 	mounts := make([]linker.Mount, 0, len(res.Entries))
-	linkNames := make([]string, 0, len(res.Entries))
 	for _, e := range res.Entries {
 		mounts = append(mounts, linker.Mount{
 			LinkName:   e.LinkName,
 			TargetPath: v.SkillPath(e.SkillRef),
 		})
-		linkNames = append(linkNames, e.LinkName)
 	}
 
 	rep, err := linker.Reconcile(res.Target.Path, v.Root, mounts)
@@ -185,7 +167,14 @@ func applyPickResult(out io.Writer, v *vault.Vault, m *manifest.Manifest, cwd st
 	printReconcileSummary(out, res.Target.Name, rep)
 
 	if localMode {
-		updated, err := linker.SyncGitExclude(cwd, res.Target.Path, linkNames)
+		mountedLinks := make([]string, 0, len(res.Entries))
+		for _, e := range res.Entries {
+			linkPath := filepath.Join(res.Target.Path, e.LinkName)
+			if info, err := os.Lstat(linkPath); err == nil && info.Mode()&os.ModeSymlink != 0 && linker.PointsInside(linkPath, v.Root) {
+				mountedLinks = append(mountedLinks, e.LinkName)
+			}
+		}
+		updated, err := linker.SyncGitExclude(cwd, res.Target.Path, mountedLinks)
 		if err != nil {
 			return fmt.Errorf("updating .git/info/exclude: %w", err)
 		}
@@ -197,9 +186,6 @@ func applyPickResult(out io.Writer, v *vault.Vault, m *manifest.Manifest, cwd st
 		return nil
 	}
 
-	if err := m.SetTarget(res.Target.Name, res.Entries); err != nil {
-		return err
-	}
 	if err := manifest.Save(v.ManifestPath(), m); err != nil {
 		return err
 	}
@@ -232,7 +218,7 @@ func scanMountedVaultEntries(dir string, v *vault.Vault) []manifest.Entry {
 			continue
 		}
 		rel, err := filepath.Rel(canonVault, resolved)
-		if err != nil || strings.HasPrefix(rel, "..") {
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			continue
 		}
 		ref := filepath.ToSlash(rel)

@@ -80,9 +80,13 @@ func TestFullWorkflowInitTidyPickSyncAndLocal(t *testing.T) {
 		t.Fatalf("claude/spec = %q, want %q", gotLink, wantVaultSpec)
 	}
 
-	// 4. skl pick --local inside a project git repository.
+	// 4. skl pick --local inside a project git repository (including a conflicting real dir).
 	projectDir := filepath.Join(home, "work", "demo-repo")
 	if err := os.MkdirAll(filepath.Join(projectDir, ".git", "info"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-create a real directory named "spec" in project .agents/skills -> must be skipped and NOT added to exclude.
+	if err := os.MkdirAll(filepath.Join(projectDir, ".agents", "skills", "spec"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	out.Reset()
@@ -90,14 +94,17 @@ func TestFullWorkflowInitTidyPickSyncAndLocal(t *testing.T) {
 		return tui.Result{
 			Confirmed: true,
 			Target:    uiOpts.Targets[0],
-			Entries:   []manifest.Entry{{SkillRef: "addyosmani/plan", LinkName: "plan"}},
+			Entries: []manifest.Entry{
+				{SkillRef: "addyosmani/plan", LinkName: "plan"},
+				{SkillRef: "addyosmani/spec", LinkName: "spec"},
+			},
 		}, nil
 	})
 	if err != nil {
 		t.Fatalf("runPick(local) error = %v", err)
 	}
 
-	// Verify local symlink created and .git/info/exclude updated, while global manifest untouched.
+	// Verify local symlink created and .git/info/exclude updated only for mounted vault symlinks.
 	localLink, err := os.Readlink(filepath.Join(projectDir, ".agents", "skills", "plan"))
 	if err != nil {
 		t.Fatalf("expected local plan symlink: %v", err)
@@ -111,6 +118,9 @@ func TestFullWorkflowInitTidyPickSyncAndLocal(t *testing.T) {
 	}
 	if !strings.Contains(string(excludeData), "/.agents/skills/plan") {
 		t.Fatalf("expected /.agents/skills/plan in exclude:\n%s", string(excludeData))
+	}
+	if strings.Contains(string(excludeData), "/.agents/skills/spec") {
+		t.Fatalf("skipped real dir 'spec' must not be added to exclude:\n%s", string(excludeData))
 	}
 
 	// 5. Simulate fresh machine: delete claude/spec symlink and run skl sync to restore it.

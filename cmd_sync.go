@@ -10,7 +10,6 @@ import (
 	"github.com/nickwkt/skl/config"
 	"github.com/nickwkt/skl/linker"
 	"github.com/nickwkt/skl/manifest"
-	"github.com/nickwkt/skl/vault"
 	"github.com/spf13/cobra"
 )
 
@@ -25,20 +24,7 @@ func newSyncCmd(opts *appOptions) *cobra.Command {
 }
 
 func runSync(out io.Writer, opts *appOptions) error {
-	cfgPath, err := opts.resolvedConfigPath()
-	if err != nil {
-		return err
-	}
-	cfg, err := config.Load(cfgPath)
-	if err != nil {
-		return fmt.Errorf("loading config (run 'skl init' first): %w", err)
-	}
-
-	vaultPath, err := cfg.ResolvedVaultPath()
-	if err != nil {
-		return err
-	}
-	v, err := vault.Open(vaultPath)
+	cfgPath, cfg, v, err := openWorkspace(opts)
 	if err != nil {
 		return err
 	}
@@ -51,25 +37,23 @@ func runSync(out io.Writer, opts *appOptions) error {
 	reconciled := make(map[string]bool, len(m.Targets))
 
 	for _, name := range slices.Sorted(maps.Keys(m.Targets)) {
-		rawTargetPath, ok := cfg.Targets[name]
-		if !ok {
+		if _, ok := cfg.Targets[name]; !ok {
 			fmt.Fprintf(out, "skip %-8s (not configured in %s)\n", name, cfgPath)
-			continue
-		}
-
-		parentOK, err := config.ParentExists(rawTargetPath)
-		if err != nil {
-			return fmt.Errorf("checking target %q: %w", name, err)
-		}
-		if !parentOK {
-			expanded, _ := config.ExpandPath(rawTargetPath)
-			fmt.Fprintf(out, "skip %-8s (parent directory %s does not exist)\n", name, filepath.Dir(expanded))
 			continue
 		}
 
 		targetDir, err := cfg.ResolvedTargetPath(name)
 		if err != nil {
 			return err
+		}
+
+		parentOK, err := config.ParentExists(targetDir)
+		if err != nil {
+			return fmt.Errorf("checking target %q: %w", name, err)
+		}
+		if !parentOK {
+			fmt.Fprintf(out, "skip %-8s (parent directory %s does not exist)\n", name, filepath.Dir(targetDir))
+			continue
 		}
 
 		entries, err := m.Targets[name].ResolvedEntries()
@@ -101,7 +85,7 @@ func runSync(out io.Writer, opts *appOptions) error {
 		}
 		targetDir, err := cfg.ResolvedTargetPath(name)
 		if err != nil {
-			continue
+			return err
 		}
 		cleaned, err := linker.CleanBroken(targetDir)
 		if err != nil {

@@ -106,3 +106,45 @@ func TestInitAndSyncEndToEnd(t *testing.T) {
 		t.Fatalf("config.Load() error = %v", err)
 	}
 }
+
+func TestInitRelativeVaultPathAndPreservesCustomTargets(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Chdir(home)
+
+	cfgPath := filepath.Join(home, ".config", "skl", "config.toml")
+	opts := &appOptions{configPath: cfgPath}
+
+	// Pre-populate config.toml with a custom target.
+	initial := &config.Config{
+		Version:   config.CurrentVersion,
+		VaultPath: "~/old-vault",
+		Targets: map[string]string{
+			"agents": "~/.agents/skills",
+			"cursor": "~/.cursor/skills",
+		},
+	}
+	if err := config.Save(cfgPath, initial); err != nil {
+		t.Fatal(err)
+	}
+
+	// Re-run init with a relative vault path.
+	var out bytes.Buffer
+	if err := runInit(strings.NewReader(""), &out, opts, "./rel-vault"); err != nil {
+		t.Fatalf("runInit(relative) error = %v", err)
+	}
+
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load() error = %v", err)
+	}
+	if !filepath.IsAbs(cfg.VaultPath) {
+		t.Fatalf("expected relative vault path saved as absolute, got %q", cfg.VaultPath)
+	}
+	if cfg.Targets["cursor"] != "~/.cursor/skills" {
+		t.Fatalf("expected custom target cursor preserved, got %v", cfg.Targets)
+	}
+	if cfg.Targets["claude"] == "" {
+		t.Fatalf("expected missing default target claude added, got %v", cfg.Targets)
+	}
+}

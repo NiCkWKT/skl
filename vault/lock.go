@@ -43,10 +43,10 @@ func LoadLock(path string) (*SkillLock, error) {
 }
 
 // InferSource determines the vault <source> directory name for skillName.
-// It extracts the owner from the lock file's source field, falling back to
-// "<owner>--<repo>" if a repo-level disambiguation is needed or already exists in v,
-// and falling back to "local" when no source can be determined.
-func (l *SkillLock) InferSource(skillName string, v *Vault, repoConflict bool) string {
+// It extracts the owner from the lock file's source field, using "<owner>--<repo>"
+// if a repo-disambiguated entry already exists in v, and falling back to "local"
+// when no valid source can be determined.
+func (l *SkillLock) InferSource(skillName string, v *Vault) string {
 	if l == nil {
 		return DefaultLocalSource
 	}
@@ -66,7 +66,7 @@ func (l *SkillLock) InferSource(skillName string, v *Vault, repoConflict bool) s
 
 	if repo != "" {
 		disambiguated := owner + "--" + repo
-		if repoConflict || (v != nil && v.HasSkill(disambiguated, skillName)) {
+		if v != nil && v.HasSkill(disambiguated, skillName) {
 			return disambiguated
 		}
 	}
@@ -113,8 +113,10 @@ func parseOwnerRepo(raw string) (owner, repo string) {
 
 func sanitizeSegment(s string) string {
 	s = strings.TrimSpace(s)
-	if s == "." || s == ".." {
+	s = strings.ReplaceAll(s, "/", "-")
+	s = strings.ReplaceAll(s, `\`, "-")
+	if s == "" || s == "." || s == ".." || strings.HasPrefix(s, ".") {
 		return ""
 	}
-	return strings.ReplaceAll(s, "/", "-")
+	return s
 }

@@ -197,3 +197,39 @@ func TestTidyOverwritePrompt(t *testing.T) {
 		t.Fatalf("expected agents/dup to be symlink to %q, got %q (err=%v)", existingInVault, got, err)
 	}
 }
+
+func TestTidyRefusesFromInsideVault(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	vaultDir := filepath.Join(home, "skill-vault")
+	localSkill := filepath.Join(vaultDir, "local", "safe-skill")
+	if err := os.MkdirAll(localSkill, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(localSkill, "SKILL.md"), []byte("# safe"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgPath := filepath.Join(home, ".config", "skl", "config.toml")
+	if err := config.Save(cfgPath, &config.Config{
+		Version:   config.CurrentVersion,
+		VaultPath: vaultDir,
+		Targets:   map[string]string{"agents": filepath.Join(home, ".agents", "skills")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := manifest.Save(filepath.Join(vaultDir, manifest.FileName), manifest.New()); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	opts := &appOptions{configPath: cfgPath}
+	err := runTidy(strings.NewReader("y\n"), &out, opts, filepath.Join(vaultDir, "local"))
+	if err == nil {
+		t.Fatalf("expected error when running tidy --from inside vault")
+	}
+	if _, statErr := os.Stat(filepath.Join(localSkill, "SKILL.md")); statErr != nil {
+		t.Fatalf("vault skill must remain intact after refused tidy: %v", statErr)
+	}
+}

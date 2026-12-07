@@ -33,20 +33,7 @@ func newTidyCmd(opts *appOptions) *cobra.Command {
 }
 
 func runTidy(in io.Reader, out io.Writer, opts *appOptions, fromFlag string) error {
-	cfgPath, err := opts.resolvedConfigPath()
-	if err != nil {
-		return err
-	}
-	cfg, err := config.Load(cfgPath)
-	if err != nil {
-		return fmt.Errorf("loading config (run 'skl init' first): %w", err)
-	}
-
-	vaultPath, err := cfg.ResolvedVaultPath()
-	if err != nil {
-		return err
-	}
-	v, err := vault.Open(vaultPath)
+	_, cfg, v, err := openWorkspace(opts)
 	if err != nil {
 		return err
 	}
@@ -61,7 +48,7 @@ func runTidy(in io.Reader, out io.Writer, opts *appOptions, fromFlag string) err
 		return err
 	}
 
-	scanTargetName, scanDir, err := resolveTidyScanDir(cfg, resolvedTargets, fromFlag)
+	scanTargetName, scanDir, err := resolveTidyScanDir(resolvedTargets, fromFlag)
 	if err != nil {
 		return err
 	}
@@ -112,7 +99,7 @@ func runTidy(in io.Reader, out io.Writer, opts *appOptions, fromFlag string) err
 			continue
 		}
 
-		source := lock.InferSource(name, v, false)
+		source := lock.InferSource(name, v)
 		res, err := v.Migrate(fullPath, source, name, confirmOverwrite)
 		if err != nil {
 			return fmt.Errorf("migrating %s: %w", name, err)
@@ -143,6 +130,8 @@ func runTidy(in io.Reader, out io.Writer, opts *appOptions, fromFlag string) err
 		}
 		flattened, err := linker.FlattenSymlinks(otherTargets, fullPath, res.Skill.Path)
 		if err != nil {
+			// Save manifest progress so already-migrated skills are not orphaned before returning.
+			_ = manifest.Save(v.ManifestPath(), m)
 			return fmt.Errorf("flattening symlinks for %s: %w", name, err)
 		}
 		for _, fl := range flattened {
@@ -154,6 +143,10 @@ func runTidy(in io.Reader, out io.Writer, opts *appOptions, fromFlag string) err
 				fmt.Fprintf(out, "  warn: could not update manifest for %s/%s: %v\n", fl.TargetName, res.Skill.Ref, err)
 			}
 			flattenedCount++
+		}
+
+		if err := manifest.Save(v.ManifestPath(), m); err != nil {
+			return err
 		}
 
 		extra := ""
@@ -196,7 +189,7 @@ func runTidy(in io.Reader, out io.Writer, opts *appOptions, fromFlag string) err
 	return nil
 }
 
-func resolveTidyScanDir(cfg *config.Config, resolvedTargets map[string]string, fromFlag string) (targetName, dir string, err error) {
+func resolveTidyScanDir(resolvedTargets map[string]string, fromFlag string) (targetName, dir string, err error) {
 	if fromFlag == "" {
 		if d, ok := resolvedTargets["agents"]; ok {
 			return "agents", d, nil
