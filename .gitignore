@@ -1,0 +1,7 @@
+# Build output
+/skl
+*.test
+*.out
+
+# macOS
+.DS_Store
