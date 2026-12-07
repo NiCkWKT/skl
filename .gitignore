@@ -3,5 +3,8 @@
 *.test
 *.out
 
+# Local docs
+/docs/
+
 # macOS
 .DS_Store
