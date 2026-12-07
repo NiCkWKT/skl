@@ -243,8 +243,12 @@ func (m Model) updateFilter(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.rebuildRows()
 		}
 	default:
-		if msg.Type == tea.KeyRunes || msg.Type == tea.KeySpace {
-			m.filterText += msg.String()
+		switch msg.Type {
+		case tea.KeySpace:
+			m.filterText += " "
+			m.rebuildRows()
+		case tea.KeyRunes:
+			m.filterText += string(msg.Runes)
 			m.rebuildRows()
 		}
 	}
@@ -282,7 +286,7 @@ func (m Model) updateRename(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	default:
 		if msg.Type == tea.KeyRunes {
-			m.renameInput += msg.String()
+			m.renameInput += string(msg.Runes)
 			m.renameErr = ""
 		}
 	}
@@ -292,11 +296,19 @@ func (m Model) updateRename(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 func (m *Model) enterSkillPicker(t TargetOption) {
 	m.activeTarget = t
 	m.stage = stagePickSkills
+	known := make(map[string]struct{}, len(m.skills))
+	for _, sk := range m.skills {
+		known[sk.Ref] = struct{}{}
+	}
 	m.selected = make(map[string]string, len(t.Preselected))
 	for _, e := range t.Preselected {
-		m.selected[e.SkillRef] = e.LinkName
+		if _, ok := known[e.SkillRef]; ok {
+			m.selected[e.SkillRef] = e.LinkName
+		}
 	}
 	m.filterText = ""
+	m.cursor = 0
+	m.offset = 0
 	m.rebuildRows()
 }
 
@@ -320,7 +332,7 @@ func (m *Model) toggleCurrentRow() {
 	if _, conflict := m.findLinkConflict(sk.Name, sk.Ref); conflict {
 		m.stage = stageRename
 		m.renameRef = sk.Ref
-		m.renameInput = sk.Source + "-" + sk.Name
+		m.renameInput = m.nextAvailableLinkName(sk)
 		m.renameErr = ""
 		return
 	}
@@ -353,11 +365,23 @@ func (m *Model) toggleGroup(source string) {
 		if _, ok := m.selected[sk.Ref]; ok {
 			continue
 		}
-		linkName := sk.Name
-		if _, conflict := m.findLinkConflict(linkName, sk.Ref); conflict {
-			linkName = sk.Source + "-" + sk.Name
+		m.selected[sk.Ref] = m.nextAvailableLinkName(sk)
+	}
+}
+
+func (m *Model) nextAvailableLinkName(sk vault.Skill) string {
+	if _, conflict := m.findLinkConflict(sk.Name, sk.Ref); !conflict {
+		return sk.Name
+	}
+	base := sk.Source + "-" + sk.Name
+	if _, conflict := m.findLinkConflict(base, sk.Ref); !conflict {
+		return base
+	}
+	for i := 2; ; i++ {
+		cand := fmt.Sprintf("%s-%d", base, i)
+		if _, conflict := m.findLinkConflict(cand, sk.Ref); !conflict {
+			return cand
 		}
-		m.selected[sk.Ref] = linkName
 	}
 }
 
@@ -414,6 +438,10 @@ func (m *Model) clampViewport() {
 		m.offset = m.cursor
 	} else if m.cursor >= m.offset+vh {
 		m.offset = m.cursor - vh + 1
+	}
+	maxOffset := max(0, len(m.rows)-vh)
+	if m.offset > maxOffset {
+		m.offset = maxOffset
 	}
 	if m.offset < 0 {
 		m.offset = 0

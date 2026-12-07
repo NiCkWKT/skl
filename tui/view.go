@@ -35,10 +35,11 @@ func (m Model) viewSelectTarget() string {
 
 	for i, t := range m.targets {
 		prefix := "  "
-		line := fmt.Sprintf("%-14s %s", t.Name, subtitleStyle.Render(t.Path))
+		nameCol := fmt.Sprintf("%-14s", t.Name)
+		line := nameCol + " " + subtitleStyle.Render(t.Path)
 		if i == m.targetCursor {
 			prefix = cursorStyle.Render("> ")
-			line = cursorStyle.Render(t.Name) + "  " + subtitleStyle.Render(t.Path)
+			line = cursorStyle.Render(nameCol) + " " + subtitleStyle.Render(t.Path)
 		}
 		b.WriteString(prefix + line + "\n")
 	}
