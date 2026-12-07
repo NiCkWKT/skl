@@ -120,8 +120,8 @@ func (m *Manifest) Validate() error {
 	if m == nil {
 		return errors.New("manifest is nil")
 	}
-	if m.Version > CurrentVersion {
-		return fmt.Errorf("unsupported manifest version %d (max supported: %d)", m.Version, CurrentVersion)
+	if m.Version < 0 || m.Version > CurrentVersion {
+		return fmt.Errorf("unsupported manifest version %d (supported: 1..%d)", m.Version, CurrentVersion)
 	}
 	var errs []error
 	for _, name := range slices.Sorted(maps.Keys(m.Targets)) {
@@ -148,6 +148,9 @@ func (m *Manifest) AddSkill(targetName, skillRef, alias string) error {
 	}
 
 	t := m.Targets[targetName]
+	t.Skills = slices.Clone(t.Skills)
+	t.Aliases = maps.Clone(t.Aliases)
+
 	if !slices.Contains(t.Skills, skillRef) {
 		t.Skills = append(t.Skills, skillRef)
 	}

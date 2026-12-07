@@ -166,3 +166,39 @@ func TestAddSkillAndSetTarget(t *testing.T) {
 		t.Fatalf("expected aliases cleared after SetTarget, got %v", m.Targets["claude"].Aliases)
 	}
 }
+
+func TestAddSkillDoesNotMutateOnError(t *testing.T) {
+	m := New()
+	if err := m.AddSkill("claude", "sourceA/review", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.AddSkill("claude", "sourceB/review", "b-review"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Clearing alias causes conflict on "review" -> must fail and preserve existing alias.
+	if err := m.AddSkill("claude", "sourceB/review", ""); err == nil {
+		t.Fatalf("expected conflict error when clearing alias")
+	}
+	if got := m.Targets["claude"].Aliases["sourceB/review"]; got != "b-review" {
+		t.Fatalf("existing alias was mutated on failed AddSkill: got %q, want %q", got, "b-review")
+	}
+
+	// Adding a third skill with an alias colliding with "b-review" -> must fail without leaving an orphan alias.
+	if err := m.AddSkill("claude", "sourceC/other", "b-review"); err == nil {
+		t.Fatalf("expected conflict error on duplicate alias")
+	}
+	if _, leaked := m.Targets["claude"].Aliases["sourceC/other"]; leaked {
+		t.Fatalf("orphan alias leaked into target on failed AddSkill: %v", m.Targets["claude"].Aliases)
+	}
+	if err := m.Validate(); err != nil {
+		t.Fatalf("manifest should remain valid after failed AddSkill: %v", err)
+	}
+}
+
+func TestValidateRejectsNegativeVersion(t *testing.T) {
+	m := &Manifest{Version: -1, Targets: map[string]Target{}}
+	if err := m.Validate(); err == nil {
+		t.Fatalf("expected error for negative manifest version")
+	}
+}

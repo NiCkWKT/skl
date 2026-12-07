@@ -79,14 +79,17 @@ func Load(path string) (*Config, error) {
 	}
 
 	cfg.Version = cmp.Or(cfg.Version, CurrentVersion)
-	if cfg.Version > CurrentVersion {
-		return nil, fmt.Errorf("unsupported config version %d (max supported: %d)", cfg.Version, CurrentVersion)
+	if cfg.Version < 1 || cfg.Version > CurrentVersion {
+		return nil, fmt.Errorf("unsupported config version %d (supported: 1..%d)", cfg.Version, CurrentVersion)
 	}
 	if strings.TrimSpace(cfg.VaultPath) == "" {
 		return nil, errors.New("config missing required vault_path")
 	}
 	if cfg.Targets == nil {
 		cfg.Targets = make(map[string]string)
+	}
+	if err := validateTargets(cfg.Targets); err != nil {
+		return nil, err
 	}
 
 	return &cfg, nil
@@ -102,6 +105,12 @@ func Save(path string, cfg *Config) error {
 	}
 
 	version := cmp.Or(cfg.Version, CurrentVersion)
+	if version < 1 || version > CurrentVersion {
+		return fmt.Errorf("unsupported config version %d (supported: 1..%d)", version, CurrentVersion)
+	}
+	if err := validateTargets(cfg.Targets); err != nil {
+		return err
+	}
 
 	var buf bytes.Buffer
 	fmt.Fprintf(&buf, "version = %d\n", version)
@@ -142,6 +151,9 @@ func (c *Config) ResolvedTargetPath(name string) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("unknown target %q", name)
 	}
+	if strings.TrimSpace(raw) == "" {
+		return "", fmt.Errorf("target %q has empty path", name)
+	}
 	expanded, err := ExpandPath(raw)
 	if err != nil {
 		return "", fmt.Errorf("expanding target %q path: %w", name, err)
@@ -169,6 +181,9 @@ func (c *Config) ResolvedTargets() (map[string]string, error) {
 // ParentExists reports whether the parent directory of targetPath exists as a directory.
 // Used by sync to skip agents not installed on the current machine.
 func ParentExists(targetPath string) (bool, error) {
+	if strings.TrimSpace(targetPath) == "" {
+		return false, errors.New("target path is empty")
+	}
 	expanded, err := ExpandPath(targetPath)
 	if err != nil {
 		return false, err
@@ -181,6 +196,18 @@ func ParentExists(targetPath string) (bool, error) {
 		return false, fmt.Errorf("checking parent directory for %s: %w", targetPath, err)
 	}
 	return info.IsDir(), nil
+}
+
+func validateTargets(targets map[string]string) error {
+	for _, name := range slices.Sorted(maps.Keys(targets)) {
+		if strings.TrimSpace(name) == "" {
+			return errors.New("config contains target with empty name")
+		}
+		if strings.TrimSpace(targets[name]) == "" {
+			return fmt.Errorf("config target %q has empty path", name)
+		}
+	}
+	return nil
 }
 
 func formatTOMLKey(k string) string {

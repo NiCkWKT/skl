@@ -49,6 +49,9 @@ func TestLoadErrors(t *testing.T) {
 	}{
 		{"missing vault_path", "version = 1\n[targets]\nclaude = \"~/.claude/skills\"\n"},
 		{"unsupported version", "version = 99\nvault_path = \"~/vault\"\n"},
+		{"negative version", "version = -1\nvault_path = \"~/vault\"\n"},
+		{"empty target path", "version = 1\nvault_path = \"~/vault\"\n[targets]\nclaude = \"\"\n"},
+		{"whitespace target path", "version = 1\nvault_path = \"~/vault\"\n[targets]\nclaude = \"   \"\n"},
 		{"invalid toml", "version = [broken"},
 	}
 
@@ -113,5 +116,20 @@ func TestParentExists(t *testing.T) {
 	}
 	if missing {
 		t.Fatalf("ParentExists(missing) = true, want false")
+	}
+
+	if _, err := ParentExists(""); err == nil {
+		t.Fatalf("ParentExists(\"\") expected error, got nil")
+	}
+}
+
+func TestResolvedTargetPathRejectsEmpty(t *testing.T) {
+	cfg := &Config{
+		Version:   CurrentVersion,
+		VaultPath: "~/vault",
+		Targets:   map[string]string{"claude": "  "},
+	}
+	if _, err := cfg.ResolvedTargetPath("claude"); err == nil {
+		t.Fatalf("ResolvedTargetPath() expected error for empty path, got nil")
 	}
 }
