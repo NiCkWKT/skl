@@ -35,7 +35,7 @@ func FindGitRoot(startDir string) (workTreeRoot, gitDir string, found bool, err 
 				if !filepath.IsAbs(gdir) {
 					gdir = filepath.Join(dir, gdir)
 				}
-				return dir, filepath.Clean(gdir), true, nil
+				return dir, resolveCommonGitDir(filepath.Clean(gdir)), true, nil
 			}
 			return "", "", false, fmt.Errorf("unexpected .git file format at %s", dotGit)
 		}
@@ -65,7 +65,7 @@ func SyncGitExclude(startDir, targetDir string, linkNames []string) (bool, error
 		return false, fmt.Errorf("resolving target dir %s: %w", targetDir, err)
 	}
 	relTarget, err := filepath.Rel(workRoot, absTarget)
-	if err != nil || strings.HasPrefix(relTarget, "..") {
+	if err != nil || relTarget == ".." || strings.HasPrefix(relTarget, ".."+string(filepath.Separator)) {
 		return false, fmt.Errorf("target dir %s is outside git worktree %s", absTarget, workRoot)
 	}
 	relTargetSlash := filepath.ToSlash(relTarget)
@@ -93,7 +93,11 @@ func SyncGitExclude(startDir, targetDir string, linkNames []string) (bool, error
 		}
 		keptLines = append(keptLines, beginMarker)
 		for _, name := range sorted {
-			keptLines = append(keptLines, "/"+relTargetSlash+"/"+name)
+			if relTargetSlash == "." {
+				keptLines = append(keptLines, "/"+name)
+			} else {
+				keptLines = append(keptLines, "/"+relTargetSlash+"/"+name)
+			}
 		}
 		keptLines = append(keptLines, endMarker)
 	}
@@ -139,4 +143,21 @@ func stripBlock(content, beginMarker, endMarker string) []string {
 		kept = kept[:len(kept)-1]
 	}
 	return kept
+}
+
+// resolveCommonGitDir follows a git worktree's commondir file so info/exclude is
+// written to $GIT_COMMON_DIR/info/exclude, where Git actually reads it.
+func resolveCommonGitDir(gitDir string) string {
+	data, err := os.ReadFile(filepath.Join(gitDir, "commondir"))
+	if err != nil {
+		return gitDir
+	}
+	common := strings.TrimSpace(string(data))
+	if common == "" {
+		return gitDir
+	}
+	if !filepath.IsAbs(common) {
+		common = filepath.Join(gitDir, common)
+	}
+	return filepath.Clean(common)
 }

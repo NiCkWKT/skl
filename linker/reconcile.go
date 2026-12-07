@@ -42,21 +42,27 @@ func Reconcile(targetDir, vaultDir string, desired []Mount) (*Report, error) {
 		return nil, fmt.Errorf("resolving vault dir %s: %w", vaultDir, err)
 	}
 
-	if err := os.MkdirAll(absTarget, 0o755); err != nil {
-		return nil, fmt.Errorf("creating target dir %s: %w", absTarget, err)
-	}
-
 	desiredMap := make(map[string]string, len(desired))
 	sortedDesired := slices.Clone(desired)
 	slices.SortFunc(sortedDesired, func(a, b Mount) int {
 		return cmp.Compare(a.LinkName, b.LinkName)
 	})
 	for _, m := range sortedDesired {
+		if err := validateLinkName(m.LinkName); err != nil {
+			return nil, fmt.Errorf("invalid mount link name %q: %w", m.LinkName, err)
+		}
+		if _, dup := desiredMap[m.LinkName]; dup {
+			return nil, fmt.Errorf("duplicate mount link name %q", m.LinkName)
+		}
 		absSkill, err := filepath.Abs(m.TargetPath)
 		if err != nil {
 			return nil, fmt.Errorf("resolving skill path %s: %w", m.TargetPath, err)
 		}
 		desiredMap[m.LinkName] = absSkill
+	}
+
+	if err := os.MkdirAll(absTarget, 0o755); err != nil {
+		return nil, fmt.Errorf("creating target dir %s: %w", absTarget, err)
 	}
 
 	rep := &Report{}
@@ -180,6 +186,16 @@ func PointsInside(symlinkPath, dir string) bool {
 		return false
 	}
 	return pathWithin(target, dir)
+}
+
+func validateLinkName(name string) error {
+	if name == "" || name == "." || name == ".." {
+		return fmt.Errorf("link name must not be empty or dot-path")
+	}
+	if strings.ContainsAny(name, `/\`) {
+		return fmt.Errorf("link name must not contain path separators")
+	}
+	return nil
 }
 
 func isBrokenSymlink(symlinkPath string) bool {

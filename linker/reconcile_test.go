@@ -119,3 +119,62 @@ func TestReconcileFullLifecycle(t *testing.T) {
 		t.Fatalf("repointed spec symlink = %q, want %q", gotTarget, altSpecPath)
 	}
 }
+
+func TestReconcileMissingVaultSkillAndNonVaultCollision(t *testing.T) {
+	vaultDir := t.TempDir()
+	targetDir := filepath.Join(t.TempDir(), "skills")
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-existing valid non-vault symlink colliding with a desired LinkName.
+	externalDir := t.TempDir()
+	if err := os.Symlink(externalDir, filepath.Join(targetDir, "ext")); err != nil {
+		t.Fatal(err)
+	}
+	extVaultSkill := makeSkillDir(t, vaultDir, "local", "ext")
+	missingVaultSkill := filepath.Join(vaultDir, "local", "missing")
+
+	rep, err := Reconcile(targetDir, vaultDir, []Mount{
+		{LinkName: "ext", TargetPath: extVaultSkill},
+		{LinkName: "missing", TargetPath: missingVaultSkill},
+	})
+	if err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+	if len(rep.Created)+len(rep.Updated) != 0 {
+		t.Fatalf("expected no created/updated links, got %+v", rep)
+	}
+	if len(rep.Warnings) != 2 {
+		t.Fatalf("expected 2 warnings (non-vault collision + missing vault skill), got %v", rep.Warnings)
+	}
+
+	// Non-vault symlink must remain untouched.
+	gotExt, err := os.Readlink(filepath.Join(targetDir, "ext"))
+	if err != nil || gotExt != externalDir {
+		t.Fatalf("ext symlink = %q (err=%v), want %q", gotExt, err, externalDir)
+	}
+	// Missing vault skill must not create a broken symlink.
+	if _, err := os.Lstat(filepath.Join(targetDir, "missing")); !os.IsNotExist(err) {
+		t.Fatalf("expected no symlink created for missing vault skill")
+	}
+}
+
+func TestReconcileRejectsInvalidAndDuplicateLinkNames(t *testing.T) {
+	vaultDir := t.TempDir()
+	targetDir := filepath.Join(t.TempDir(), "skills")
+	specPath := makeSkillDir(t, vaultDir, "addyosmani", "spec")
+
+	for _, badName := range []string{"", ".", "..", "../escape", "a/b"} {
+		if _, err := Reconcile(targetDir, vaultDir, []Mount{{LinkName: badName, TargetPath: specPath}}); err == nil {
+			t.Fatalf("Reconcile() expected error for invalid link name %q", badName)
+		}
+	}
+
+	if _, err := Reconcile(targetDir, vaultDir, []Mount{
+		{LinkName: "spec", TargetPath: specPath},
+		{LinkName: "spec", TargetPath: specPath},
+	}); err == nil {
+		t.Fatalf("Reconcile() expected error for duplicate link name")
+	}
+}
