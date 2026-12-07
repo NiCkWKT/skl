@@ -10,7 +10,7 @@ import (
 
 func TestDefaultTargets(t *testing.T) {
 	got := DefaultTargets()
-	wantKeys := []string{"agents", "claude", "codex", "gemini", "pi"}
+	wantKeys := []string{"agents", "agy", "claude", "codex", "gemini", "pi"}
 	for _, k := range wantKeys {
 		if got[k] == "" {
 			t.Errorf("DefaultTargets() missing key %q", k)

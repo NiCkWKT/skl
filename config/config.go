@@ -27,6 +27,7 @@ type Config struct {
 func DefaultTargets() map[string]string {
 	return map[string]string{
 		"agents": "~/.agents/skills",
+		"agy":    "~/.gemini/config/skills",
 		"claude": "~/.claude/skills",
 		"codex":  "~/.codex/skills",
 		"gemini": "~/.gemini/skills",
