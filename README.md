@@ -18,9 +18,13 @@ Minimalist skill symlink manager for multiple Coding Agents (Claude Code, Codex,
 Requires Go (1.27+):
 
 ```bash
+go install github.com/nickwkt/skl@latest
+```
+
+Or build from source:
+
+```bash
 go build -o skl .
-# or install to your $GOPATH/bin
-go install .
 ```
 
 ## Quick Start
