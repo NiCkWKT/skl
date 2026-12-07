@@ -30,7 +30,6 @@ func DefaultTargets() map[string]string {
 		"agy":    "~/.gemini/config/skills",
 		"claude": "~/.claude/skills",
 		"codex":  "~/.codex/skills",
-		"gemini": "~/.gemini/skills",
 		"pi":     "~/.pi/agent/skills",
 	}
 }
