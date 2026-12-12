@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/BurntSushi/toml"
 )
@@ -69,7 +70,49 @@ func ValidateSegment(seg string) error {
 	if strings.ContainsAny(seg, `/\`) {
 		return fmt.Errorf("segment %q must not contain path separators", seg)
 	}
+	for _, r := range seg {
+		if unicode.IsControl(r) {
+			return fmt.Errorf("segment %q must not contain control characters", seg)
+		}
+	}
 	return nil
+}
+
+// QuoteTOMLString encodes s as a TOML v1.0-compliant basic string.
+func QuoteTOMLString(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\b':
+			b.WriteString(`\b`)
+		case '\t':
+			b.WriteString(`\t`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\f':
+			b.WriteString(`\f`)
+		case '\r':
+			b.WriteString(`\r`)
+		default:
+			if unicode.IsControl(r) {
+				if r <= 0xFFFF {
+					fmt.Fprintf(&b, `\u%04X`, r)
+				} else {
+					fmt.Fprintf(&b, `\U%08X`, r)
+				}
+			} else {
+				b.WriteRune(r)
+			}
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
 }
 
 // ResolvedEntries validates the target's skills and aliases, returning entries sorted by LinkName.
@@ -175,6 +218,57 @@ func (m *Manifest) AddSkill(targetName, skillRef, alias string) error {
 	return nil
 }
 
+// HasSkill reports whether skillRef is referenced in any target's skills or aliases.
+func (m *Manifest) HasSkill(skillRef string) bool {
+	if m == nil {
+		return false
+	}
+	for _, t := range m.Targets {
+		if slices.Contains(t.Skills, skillRef) {
+			return true
+		}
+		if _, ok := t.Aliases[skillRef]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// RemoveSkill removes skillRef (and any alias) from every target in the manifest.
+// It returns true if at least one target was modified.
+func (m *Manifest) RemoveSkill(skillRef string) bool {
+	if m == nil {
+		return false
+	}
+	removed := false
+	for name, t := range m.Targets {
+		inSkills := slices.Contains(t.Skills, skillRef)
+		_, inAliases := t.Aliases[skillRef]
+		if !inSkills && !inAliases {
+			continue
+		}
+
+		updated := Target{
+			Skills:  slices.Clone(t.Skills),
+			Aliases: maps.Clone(t.Aliases),
+		}
+		if inSkills {
+			updated.Skills = slices.DeleteFunc(updated.Skills, func(s string) bool {
+				return s == skillRef
+			})
+		}
+		if inAliases {
+			delete(updated.Aliases, skillRef)
+			if len(updated.Aliases) == 0 {
+				updated.Aliases = nil
+			}
+		}
+		m.Targets[name] = updated
+		removed = true
+	}
+	return removed
+}
+
 // SetTarget replaces targetName's skills and aliases from resolved entries.
 func (m *Manifest) SetTarget(targetName string, entries []Entry) error {
 	if m.Targets == nil {
@@ -248,7 +342,7 @@ func Save(path string, m *Manifest) error {
 		} else {
 			buf.WriteString("skills = [\n")
 			for _, s := range skills {
-				fmt.Fprintf(&buf, "  %q,\n", s)
+				fmt.Fprintf(&buf, "  %s,\n", QuoteTOMLString(s))
 			}
 			buf.WriteString("]\n")
 		}
@@ -256,7 +350,7 @@ func Save(path string, m *Manifest) error {
 		if len(t.Aliases) > 0 {
 			fmt.Fprintf(&buf, "\n[targets.%s.aliases]\n", formatTOMLKey(name))
 			for _, ref := range slices.Sorted(maps.Keys(t.Aliases)) {
-				fmt.Fprintf(&buf, "%q = %q\n", ref, t.Aliases[ref])
+				fmt.Fprintf(&buf, "%s = %s\n", QuoteTOMLString(ref), QuoteTOMLString(t.Aliases[ref]))
 			}
 		}
 	}
@@ -274,7 +368,7 @@ func formatTOMLKey(k string) string {
 	for _, r := range k {
 		isBare := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-'
 		if !isBare {
-			return fmt.Sprintf("%q", k)
+			return QuoteTOMLString(k)
 		}
 	}
 	if k == "" {
