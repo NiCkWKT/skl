@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/BurntSushi/toml"
 	"github.com/google/go-cmp/cmp"
 )
 
@@ -200,5 +201,88 @@ func TestValidateRejectsNegativeVersion(t *testing.T) {
 	m := &Manifest{Version: -1, Targets: map[string]Target{}}
 	if err := m.Validate(); err == nil {
 		t.Fatalf("expected error for negative manifest version")
+	}
+}
+
+func TestHasAndRemoveSkill(t *testing.T) {
+	m := New()
+	if err := m.AddSkill("claude", "sourceA/review", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.AddSkill("claude", "sourceB/review", "b-review"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.AddSkill("agents", "sourceB/review", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	if !m.HasSkill("sourceB/review") {
+		t.Fatalf("expected HasSkill(sourceB/review) = true")
+	}
+	if m.HasSkill("sourceC/missing") {
+		t.Fatalf("expected HasSkill(sourceC/missing) = false")
+	}
+
+	if removed := m.RemoveSkill("sourceC/missing"); removed {
+		t.Fatalf("expected RemoveSkill(missing) = false")
+	}
+	if removed := m.RemoveSkill("sourceB/review"); !removed {
+		t.Fatalf("expected RemoveSkill(sourceB/review) = true")
+	}
+	if m.HasSkill("sourceB/review") {
+		t.Fatalf("expected sourceB/review removed from all targets")
+	}
+	if len(m.Targets["claude"].Skills) != 1 || m.Targets["claude"].Skills[0] != "sourceA/review" {
+		t.Fatalf("unexpected remaining claude skills: %+v", m.Targets["claude"].Skills)
+	}
+	if m.Targets["claude"].Aliases != nil {
+		t.Fatalf("expected empty aliases map cleaned to nil, got %+v", m.Targets["claude"].Aliases)
+	}
+	if len(m.Targets["agents"].Skills) != 0 {
+		t.Fatalf("expected agents skills empty, got %+v", m.Targets["agents"].Skills)
+	}
+	if err := m.Validate(); err != nil {
+		t.Fatalf("manifest invalid after RemoveSkill: %v", err)
+	}
+}
+
+func TestValidateSegmentRejectsControlCharacters(t *testing.T) {
+	bad := []string{
+		"demo\x1b[31m",
+		"bell\a",
+		"vtab\v",
+		"newline\n",
+		"cr\r",
+		"nul\x00",
+		"del\x7f",
+	}
+	for _, seg := range bad {
+		if err := ValidateSegment(seg); err == nil {
+			t.Errorf("ValidateSegment(%q) = nil, want error", seg)
+		}
+	}
+}
+
+func TestQuoteTOMLStringRoundTripsControlCharacters(t *testing.T) {
+	samples := []string{
+		"plain",
+		`quote " and backslash \`,
+		"esc:\x1b bell:\a vtab:\v bs:\b tab:\t nl:\n ff:\f cr:\r nul:\x00 del:\x7f",
+		"unicode: 日本語 🚀",
+	}
+	for _, s := range samples {
+		encoded := QuoteTOMLString(s)
+		if strings.Contains(encoded, `\x`) || strings.Contains(encoded, `\a`) || strings.Contains(encoded, `\v`) {
+			t.Fatalf("QuoteTOMLString(%q) emitted invalid TOML escape: %s", s, encoded)
+		}
+		var doc struct {
+			Val string `toml:"val"`
+		}
+		if err := toml.Unmarshal([]byte("val = "+encoded+"\n"), &doc); err != nil {
+			t.Fatalf("toml.Unmarshal failed for %s: %v", encoded, err)
+		}
+		if doc.Val != s {
+			t.Fatalf("round-trip mismatch: got %q, want %q", doc.Val, s)
+		}
 	}
 }

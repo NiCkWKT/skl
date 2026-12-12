@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"strings"
+
+	"github.com/nickwkt/skl/remote"
 )
 
 // SkillLock represents the subset of ~/.agents/.skill-lock.json used for source inference.
@@ -73,9 +75,70 @@ func (l *SkillLock) InferSource(skillName string, v *Vault) string {
 	return owner
 }
 
+// InferRepoURL returns a canonical cloneable Git URL for skillName from .skill-lock.json,
+// or an empty string if the entry is local, missing, or not a valid remote Git repository.
+func (l *SkillLock) InferRepoURL(skillName string) string {
+	if l == nil {
+		return ""
+	}
+	entry, ok := l.Skills[skillName]
+	if !ok {
+		return ""
+	}
+	if strings.EqualFold(strings.TrimSpace(entry.SourceType), DefaultLocalSource) {
+		return ""
+	}
+	if u := parseLockRepoURL(entry.SourceURL); u != "" {
+		return u
+	}
+	return parseLockRepoURL(entry.Source)
+}
+
+// MatchesSource reports whether the .skill-lock.json record for skillName corresponds to
+// a remote skill archived under vaultSource (matching either <owner> or <owner>--<repo>).
+func (l *SkillLock) MatchesSource(skillName, vaultSource string) bool {
+	if l == nil || vaultSource == "" || vaultSource == DefaultLocalSource {
+		return false
+	}
+	if l.InferRepoURL(skillName) == "" {
+		return false
+	}
+	entry, ok := l.Skills[skillName]
+	if !ok {
+		return false
+	}
+	raw := entry.Source
+	if raw == "" {
+		raw = entry.SourceURL
+	}
+	owner, repo := parseOwnerRepo(raw)
+	if owner == "" {
+		return false
+	}
+	if vaultSource == owner {
+		return true
+	}
+	return repo != "" && vaultSource == owner+"--"+repo
+}
+
+func parseLockRepoURL(raw string) string {
+	spec, err := remote.ParseRemoteSource(raw)
+	if err != nil {
+		return ""
+	}
+	if spec.Ref != "" || spec.Subpath != "" {
+		return ""
+	}
+	if err := remote.ValidateRepoURL(spec.RepoURL); err != nil {
+		return ""
+	}
+	return spec.RepoURL
+}
+
 // parseOwnerRepo extracts (owner, repo) from strings like:
 //   - "addyosmani/agent-skills"
 //   - "https://github.com/addyosmani/agent-skills.git"
+//   - "https://gitlab.com/group/subgroup/repo.git"
 //   - "git@github.com:addyosmani/agent-skills.git"
 //   - "addyosmani"
 func parseOwnerRepo(raw string) (owner, repo string) {
@@ -83,23 +146,16 @@ func parseOwnerRepo(raw string) (owner, repo string) {
 	if s == "" {
 		return "", ""
 	}
-	s = strings.TrimSuffix(s, ".git")
-	s = strings.TrimSuffix(s, "/")
-
-	// Strip URL scheme + host.
-	if idx := strings.Index(s, "://"); idx != -1 {
-		rest := s[idx+3:]
-		if slash := strings.Index(rest, "/"); slash != -1 {
-			s = rest[slash+1:]
-		} else {
-			return "", ""
-		}
-	} else if strings.HasPrefix(s, "git@") {
-		if colon := strings.Index(s, ":"); colon != -1 {
-			s = s[colon+1:]
-		}
+	if spec, err := remote.ParseRemoteSource(s); err == nil {
+		return spec.Owner, spec.RepoName
+	}
+	// Do not fall back for URLs or SCP specs that failed remote validation.
+	if strings.Contains(s, "://") || strings.Contains(s, ":") {
+		return "", ""
 	}
 
+	s = strings.TrimSuffix(s, ".git")
+	s = strings.TrimSuffix(s, "/")
 	parts := strings.Split(strings.Trim(s, "/"), "/")
 	if len(parts) == 0 || parts[0] == "" {
 		return "", ""
@@ -115,7 +171,7 @@ func sanitizeSegment(s string) string {
 	s = strings.TrimSpace(s)
 	s = strings.ReplaceAll(s, "/", "-")
 	s = strings.ReplaceAll(s, `\`, "-")
-	if s == "" || s == "." || s == ".." || strings.HasPrefix(s, ".") {
+	if err := ValidateSegment(s); err != nil {
 		return ""
 	}
 	return s
