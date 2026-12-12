@@ -1,165 +1,249 @@
-# Task List: skl MVP
+# Task List: Remote Skill Lifecycle (`add`, `update`, `rm`)
 
 Plan document: [tasks/plan.md](plan.md)
+Source spec: [SPEC-package-management.md](../SPEC-package-management.md)
 
 ---
 
-## Phase 1: Foundation
+## Phase 1: Foundation (Vault Lockfile, Atomic Ops & Remote Git Layer)
 
-### Task 1: 初始化 Go 模块、Cobra 骨架与 `config` 包
+### Task 1: Implement vault lockfile persistence and directory hashing
 
-**Description:** 初始化 `go.mod`（Go 1.27+），搭建根包 Cobra CLI 骨架（注册 `init`、`tidy`、`pick`、`sync` 占位子命令），并实现 `config` 包用于读写 `~/.config/skl/config.toml`、提供默认 Agent target 预设、展开 `~` 路径以及检测 target 父目录是否存在。
+**Description:** Add `<vault>/lock.toml` data structures, deterministic sorted TOML serialization/deserialization (`LoadLockFile`, `SaveLockFile`), `Vault.LockPath()`, and deterministic umask-invariant directory hashing (`HashDir`) in the `vault` package.
 
 **Acceptance criteria:**
-- [ ] `config.DefaultTargets()` 包含 `agents`、`claude`、`pi`、`codex`、`gemini` 五个预设映射
-- [ ] `config.Load(path)` 与 `config.Save(path, cfg)` 可完整 round-trip `config.toml`，并自动展开 `vault_path` 和 target 路径中的 `~`
-- [ ] `skl --help` 正确展示四个子命令说明
+- [x] `Vault.LockPath()` returns `<vault>/lock.toml`, and `LoadLockFile` returns an empty version-1 `LockFile` (nil error) when the file does not exist while validating strict two-level `<source>/<skill>` keys (via `manifest.ParseSkillRef`), `version`, and required `repo` field when present.
+- [x] `SaveLockFile` writes `[skills."<source>/<skill>"]` blocks sorted lexicographically with deterministic field order, omitting empty `subpath`/`ref`/`commit` and `pinned = false`, and round-trips cleanly through `LoadLockFile`.
+- [x] `HashDir` produces a `sha256:<hex>` digest by lexically walking the skill directory, skipping `.git`, hashing relative slash paths, entry kinds (`dir`, `symlink:<target>`, `file:exec` for `mode&0o111 != 0` else `file:reg`), and file bytes — remaining invariant across non-executable `chmod` changes while detecting file edits, exec-bit toggles, symlink target changes, and added/removed entries.
 
 **Verification:**
-- [ ] Tests pass: `go test ./config/...`
-- [ ] Build succeeds: `go build -o /tmp/skl .`
-- [ ] Manual check: `/tmp/skl --help` 输出干净
+- [x] Tests pass: `go test -race -v ./vault -run 'TestLockFile|TestHashDir'`
+- [x] Full package & vet pass: `go test -race ./vault/... && go vet ./...`
+- [x] Build succeeds: `go build ./...`
 
 **Dependencies:** None
 
 **Files likely touched:**
-- `go.mod`
-- `main.go`
-- `config/config.go`
-- `config/config_test.go`
-
-**Estimated scope:** Small (4 files)
-
----
-
-### Task 2: 实现 `manifest` 包（TOML 读写、确定性排序与冲突校验）
-
-**Description:** 实现 `<vault>/manifest.toml` 的数据结构、加载与保存逻辑，支持可选 `aliases` 映射、最终软链名解析与同 target 下的同名冲突校验，写入时保证 target 键与 `skills` 列表按字典序确定性输出。
-
-**Acceptance criteria:**
-- [ ] `manifest.Load(path)` 正确解析带/不带 `aliases` 的 `manifest.toml`
-- [ ] `manifest.Save(path, m)` 输出稳定有序的 TOML（空 `aliases` 不输出）
-- [ ] `Target.ResolvedEntries()` 能返回每个 skill 的 `(SkillRef, LinkName)`，并在同一 target 出现重复 `LinkName` 或非法 alias（含 `/`、`..`）时返回明确错误
-
-**Verification:**
-- [ ] Tests pass: `go test ./manifest/...`
-- [ ] Build succeeds: `go build ./...`
-
-**Dependencies:** Task 1
-
-**Files likely touched:**
-- `manifest/manifest.go`
-- `manifest/manifest_test.go`
-
-**Estimated scope:** Small (2 files)
-
----
-
-### Task 3: 实现 `vault` 发现与 `.skill-lock.json` 来源推断
-
-**Description:** 实现 `vault.Vault` 领域对象，按严格两层 `<source>/<skill>/` 规则扫描 Vault 中所有包含 `SKILL.md` 的 Skill 目录（忽略 `.git` 等隐藏目录）；同时实现 `.skill-lock.json` 解析器，根据 Skill 名称推断 `source`（默认取 `owner`，同一 `owner` 下不同 repo 冲突时回退为 `owner--repo`，未知则归 `local`）。
-
-**Acceptance criteria:**
-- [ ] `v.ListSkills()` 严格返回两层结构中含 `SKILL.md` 的有效 Skill，忽略非 Skill 目录与嵌套更深的目录
-- [ ] `vault.InferSource(lockPath, skillName, existingVault)` 正确处理命中 `owner`、同 `owner` 不同 repo 冲突升级为 `owner--repo`、锁文件缺失/未命中降级为 `local` 三种场景
-
-**Verification:**
-- [ ] Tests pass: `go test ./vault/...`
-- [ ] Build succeeds: `go build ./...`
-
-**Dependencies:** Task 1
-
-**Files likely touched:**
 - `vault/vault.go`
-- `vault/lock.go`
-- `vault/vault_test.go`
+- `vault/lockfile.go`
+- `vault/lockfile_test.go`
 
 **Estimated scope:** Medium (3 files)
 
 ---
 
-### Checkpoint: After Tasks 1-3 (Foundation)
-- [ ] `go test ./...` 全部通过
-- [ ] `go build ./...` 无错误
-- [ ] `config.toml` 与 `manifest.toml` schema round-trip 验证通过
+### Task 2: Add atomic vault skill install and removal helpers
 
----
-
-## Phase 2: Core Commands (`init`, `sync`, `tidy`)
-
-### Task 4: 实现 `linker` 软链对账核心
-
-**Description:** 实现 `linker.Reconcile(targetDir, vaultDir, desired)`，将目标目录幂等对账为期望的绝对路径软链集合：新增缺失软链、更新指向变更的 Vault 软链、移除已取消勾选的 Vault 软链、清理目标目录中所有悬空断链，并在目标位置存在同名非软链实体时跳过并记录警告。
+**Description:** Add non-destructive `Vault.InstallDir` (staging a copy with `.git` stripped and atomically swapping via `.skl-backup-*` with rollback on failure) and `Vault.RemoveSkill` (removing `<vault>/<source>/<skill>` and pruning an emptied `<vault>/<source>` parent) in `vault/migrate.go`.
 
 **Acceptance criteria:**
-- [ ] 新增、保留、更新、移除 Vault 软链均幂等，重复执行无多余变更
-- [ ] 目标目录中任意悬空断链（含非 Vault 指向）均被清理并记录到返回的 `Report`
-- [ ] 目标目录中已有同名实体目录/文件或非 Vault 有效软链绝不被删除或覆盖，且在 `Report.Warnings` 中明确报告
+- [x] `InstallDir` validates `<source>` and `<skill>` segments, copies `srcDir` into `<vault>/<source>/<skill>` while skipping `.git` and leaving `srcDir` unmodified, honors `confirmOverwrite` when destination exists, and atomically swaps via `.skl-backup-*` (restoring the previous skill on error).
+- [x] `RemoveSkill` validates segments, removes `<vault>/<source>/<skill>` when present (returning `removed=false, err=nil` if absent), and deletes `<vault>/<source>` only if it becomes empty (never removing `v.Root`).
+- [x] Unit tests cover fresh install, `.git` stripping, overwrite decline/confirm, backup rollback on copy/swap failure, non-destructive source preservation, and empty vs non-empty `<source>` pruning on removal.
 
 **Verification:**
-- [ ] Tests pass: `go test ./linker/...`
-- [ ] Build succeeds: `go build ./...`
+- [x] Tests pass: `go test -race -v ./vault -run 'TestInstallDir|TestRemoveSkill'`
+- [x] Full package & vet pass: `go test -race ./vault/... && go vet ./...`
+- [x] Build succeeds: `go build ./...`
 
-**Dependencies:** Task 2, Task 3
-
-**Files likely touched:**
-- `linker/reconcile.go`
-- `linker/reconcile_test.go`
-
-**Estimated scope:** Small (2 files)
-
----
-
-### Task 5: 实现 `skl init` 与 `skl sync` 子命令
-
-**Description:** 实现 `skl init`（交互式输入/确认 Vault 路径、自动探测本机存在的 Agent 目录、生成 `config.toml` 与初始 `manifest.toml`）和 `skl sync`（按 `manifest.toml` 与本机 `config.toml` 对账所有全局 target，父目录不存在的 Agent 自动跳过并提示，打印汇总报告）。
-
-**Acceptance criteria:**
-- [ ] `skl init` 可初始化全新 Vault 或接入已 `git clone` 的现有 Vault（保留已有 `manifest.toml`）
-- [ ] `skl sync` 对本机存在的 Agent 目录幂等重建绝对软链并清理断链
-- [ ] `skl sync` 遇到本机未安装的 Agent（父目录不存在）时跳过并打印清晰提示，不创建多余目录
-
-**Verification:**
-- [ ] Tests pass: `go test ./...`
-- [ ] Build succeeds: `go build ./...`
-- [ ] Manual check: 在临时目录模拟新机器 `sync` 全流程
-
-**Dependencies:** Task 1, Task 2, Task 4
-
-**Files likely touched:**
-- `cmd_init.go`
-- `cmd_sync.go`
-- `cmd_init_sync_test.go`
-
-**Estimated scope:** Medium (3 files)
-
----
-
-### Checkpoint: After Tasks 4-5 (Init & Sync E2E)
-- [ ] `go test ./...` 全部通过
-- [ ] `skl init` + `skl sync` 在真实临时目录端到端跑通
-
----
-
-### Task 6: 实现 `skl tidy`（实体迁入、同名覆盖确认与一跳拉平）
-
-**Description:** 实现实体目录迁入 Vault（检测并剥离嵌套 `.git`、Vault 已存在同名 `<source>/<skill>` 时回调提示确认覆盖或跳过、支持跨设备移动回退）、扫描所有已知 Agent 目录将指向被迁移实体的旧软链拉平为直连 Vault 的一跳软链，并串联为 `skl tidy` 子命令（同时更新 `manifest.toml` 并清理全部悬空断链）。
-
-**Acceptance criteria:**
-- [ ] `skl tidy` 自动识别扫描目录中的非软链实体 Skill（含 `SKILL.md`）并按推断的 `source` 迁入 Vault
-- [ ] 迁入目录内自带 `.git` 时自动剥离（或按提示处理），不产生嵌套 Git 仓库；Vault 已存在同名 Skill 时提示确认覆盖/跳过
-- [ ] 原地实体替换为指向 Vault 的绝对软链，且其他已知 Agent 目录中指向该旧实体的软链（无论相对或绝对）全部自动拉平为直连 Vault 的一跳软链，并同步写入 `manifest.toml`
-- [ ] 同步清理各已知 Target 目录中的全部悬空断链并打印摘要
-
-**Verification:**
-- [ ] Tests pass: `go test ./...`
-- [ ] Build succeeds: `go build ./...`
-
-**Dependencies:** Task 3, Task 4, Task 5
+**Dependencies:** None
 
 **Files likely touched:**
 - `vault/migrate.go`
-- `linker/flatten.go`
+- `vault/vault_test.go`
+
+**Estimated scope:** Small (2 files)
+
+---
+
+### Task 3: Implement remote Git source-spec parser
+
+**Description:** Create the `remote` package's source parser (`ParseSource`, `SourceSpec`, `SameRepo`) supporting GitHub shorthands (`owner/repo`, `owner/repo@ref`), GitHub `/tree/<ref>/<subpath>` browser URLs, HTTPS/SSH/`file://` Git URLs, and existing local Git repository paths, with `--ref` override and path-traversal / flag-injection validation.
+
+**Acceptance criteria:**
+- [x] `ParseSource` correctly parses `<owner>/<repo>`, `<owner>/<repo>@<ref>`, `https://github.com/<owner>/<repo>/tree/<ref>/<subpath>`, `https://...`, `git@<host>:<owner>/<repo>.git`, `file:///...`, and existing local Git repository paths into canonical `RepoURL`, `Owner`, `RepoName`, `Ref`, and `Subpath`.
+- [x] Explicit `refOverride` overrides `@ref` or URL `/tree/<ref>` (and rejects refs starting with `-` or subpaths containing `..` traversal).
+- [x] `SameRepo` treats equivalent URL forms (e.g., with/without `.git` suffix or trailing `/`) as equal for collision disambiguation.
+
+**Verification:**
+- [x] Tests pass: `go test -race -v ./remote -run 'TestParseSource|TestSameRepo'`
+- [x] Vet & build pass: `go vet ./... && go build ./...`
+
+**Dependencies:** None
+
+**Files likely touched:**
+- `remote/source.go`
+- `remote/source_test.go`
+
+**Estimated scope:** Small (2 files)
+
+---
+
+### Checkpoint: After Tasks 1–3 (Vault & Source Parsing Foundation)
+- [x] `go test -race ./vault/... ./remote/...` passes with zero failures
+- [x] `go vet ./...` and `go build ./...` succeed cleanly
+- [x] `lock.toml` schema round-trip, `HashDir` invariance, atomic install/remove, and all `<source-spec>` formats verified
+
+---
+
+### Task 4: Implement remote Git transport runner
+
+**Description:** Implement the `remote.GitRunner` interface and `remote.ExecGit` implementation backed by system `git` via `os/exec` (`exec.CommandContext`), supporting `LSRemote` (default `HEAD`, branches, lightweight tags, and annotated tag `^{}` peeling), shallow `Clone` (`--depth 1`), `RevParseHEAD`, and `IsTag` detection, verified offline against local temp Git repos.
+
+**Acceptance criteria:**
+- [x] `ExecGit` checks `exec.LookPath("git")` returning a clear user-facing error if `git` is missing, sets `GIT_TERMINAL_PROMPT=0`, and passes `--` before positional repo arguments.
+- [x] `LSRemote` resolves default `HEAD`, branch refs, lightweight tags, and annotated tags (peeling `refs/tags/<ref>^{}` to match `RevParseHEAD`), returning clear errors for missing refs or unreachable repos.
+- [x] `Clone` performs `git clone --depth 1 [--branch <ref>]`, `RevParseHEAD` returns the 40-char commit SHA, and `IsTag` accurately distinguishes a Git tag from a branch — all tested offline with real `git init` repos in `t.TempDir()`.
+
+**Verification:**
+- [x] Tests pass: `go test -race -v ./remote -run 'TestExecGit|TestLSRemote|TestClone'`
+- [x] Vet & build pass: `go vet ./... && go build ./...`
+
+**Dependencies:** Task 3
+
+**Files likely touched:**
+- `remote/git.go`
+- `remote/git_test.go`
+
+**Estimated scope:** Small (2 files)
+
+---
+
+### Task 5: Implement monorepo `SKILL.md` discovery
+
+**Description:** Implement `remote.DiscoverSkills` to locate skills inside a cloned repository directory, handling explicit `/tree/` subpaths, single-skill root repos (`subpath = "."`), and monorepo lexical traversal that stops descending once a skill directory is found (`filepath.SkipDir`).
+
+**Acceptance criteria:**
+- [x] Explicit `subpath` verifies `<repoDir>/<subpath>/SKILL.md` exists (rejecting escaping paths and missing `SKILL.md`), and root `<repoDir>/SKILL.md` yields a single skill with `Subpath = "."` and sanitized `repoName` as `Name`.
+- [x] Monorepo discovery walks lexically, skips `.git`, `.github`, `node_modules`, `vendor`, and dot-directories other than `.claude` and `.agents`, and returns `filepath.SkipDir` upon encountering a `SKILL.md` so nested reference folders containing `SKILL.md` are never misidentified as separate skills.
+- [x] Returns a clear error when zero skills are found in the repository.
+
+**Verification:**
+- [x] Tests pass: `go test -race -v ./remote -run TestDiscoverSkills`
+- [x] Full package & vet pass: `go test -race ./remote/... && go vet ./...`
+- [x] Build succeeds: `go build ./...`
+
+**Dependencies:** Task 3
+
+**Files likely touched:**
+- `remote/discover.go`
+- `remote/discover_test.go`
+
+**Estimated scope:** Small (2 files)
+
+---
+
+### Checkpoint: After Tasks 4–5 (Remote Git Layer)
+- [x] `go test -race ./...` passes completely offline (no network calls)
+- [x] `go vet ./...` and `go build ./...` succeed cleanly
+- [x] Real local Git repo clone, `ls-remote`, tag detection, and monorepo `SKILL.md` discovery all verified
+
+---
+
+## Phase 2: Remote Install (`skl add`)
+
+### Task 6: Implement Bubble Tea monorepo skill multi-select UI
+
+**Description:** Build `tui/multiselect.go` (reusing Lipgloss styles from `tui/view.go`) providing an interactive multi-skill selection list for monorepo `skl add` with keyboard navigation, item toggling, select-all toggle, live `/` filtering, viewport scrolling, and `(installed)` badges.
+
+**Acceptance criteria:**
+- [x] Supports `up`/`k`, `down`/`j`, `space` (toggle item), `a` (toggle all visible items), `/` (case-insensitive filter over skill name/subpath), `enter` (confirm), and `q`/`esc`/`ctrl+c` (cancel, or clear active filter on first `esc`).
+- [x] Displays an `(installed)` badge next to skills already present in Vault and clamps viewport scrolling on `tea.WindowSizeMsg`.
+- [x] Headless `tea.Model.Update` table-driven unit tests cover toggling, `a` select-all/deselect-all, `/` filtering, cancellation, viewport clamping, and view rendering.
+
+**Verification:**
+- [x] Tests pass: `go test -race -v ./tui -run TestMultiSelect`
+- [x] Full package & vet pass: `go test -race ./tui/... && go vet ./...`
+- [x] Build succeeds: `go build ./...`
+
+**Dependencies:** None
+
+**Files likely touched:**
+- `tui/multiselect.go`
+- `tui/multiselect_test.go`
+
+**Estimated scope:** Small (2 files)
+
+---
+
+### Task 7: Implement `skl add` command
+
+**Description:** Implement `cmd_add.go` and register `add` in `main.go`, wiring `remote.ParseSource`, `remote.GitRunner`, `remote.DiscoverSkills`, `tui.RunMultiSelect`, `vault.InstallDir`, `vault.HashDir`, `vault.SaveLockFile`, and optional `--target` mounting via `manifest.AddSkill` + `linker.Reconcile`.
+
+**Acceptance criteria:**
+- [x] Supports `<source-spec>` (shorthand, `@ref`, `/tree/<ref>/<subpath>`, Git URLs, local repos) and all flags (`--skill`, `--all`, `--ref`, `--pin`, `--source`, `--target`, `--force`), auto-implying `pinned = true` when `--ref`/`@ref` resolves to a Git tag and erroring cleanly in non-TTY mode when >1 skills exist without `--skill`/`--all`.
+- [x] Resolves `<source>` (`--source` > `<owner>` > `local`), disambiguates to `<owner>--<repo>` when `<vault>/<owner>/<skill>` belongs to a different repo or is untracked, prompts `Overwrite <source>/<skill>? [y/N]` for same-repo collisions unless `--force`, strips `.git`, and writes deterministic `<vault>/lock.toml` entries.
+- [x] Leaves `manifest.toml` and agent target directories untouched by default (printing `Run 'skl pick' to mount`), and when `--target` is passed validates targets up front, updates `manifest.toml`, and reconciles targets whose parent directory exists.
+
+**Verification:**
+- [x] Tests pass: `go test -race -v . -run TestAdd`
+- [x] Full test & vet pass: `go test -race ./... && go vet ./...`
+- [x] Build & CLI check: `go build -o skl . && ./skl add --help`
+
+**Dependencies:** Task 1, Task 2, Task 3, Task 4, Task 5, Task 6
+
+**Files likely touched:**
+- `cmd_add.go`
+- `cmd_add_test.go`
+- `main.go`
+
+**Estimated scope:** Medium (3 files)
+
+---
+
+### Checkpoint: After Tasks 6–7 (`skl add` End-to-End)
+- [x] `go test -race ./...` and `go vet ./...` pass
+- [x] `go build -o skl .` succeeds cleanly
+- [x] Single-skill, monorepo multi-select, GitHub `/tree/` URL, tag auto-pinning, disambiguation, and `--target` flows verified offline
+
+---
+
+## Phase 3: Upstream Updates & Legacy Backfill (`skl update`, `skl tidy`)
+
+### Task 8: Implement `skl update` command
+
+**Description:** Implement `cmd_update.go` and register `update` in `main.go` with optional `<source>` or `<source>/<skill>` filtering, `--check`, and `--force`, grouping entries by `(repo, ref)` to check upstream via `git ls-remote`, avoiding clones when unchanged, protecting pinned/locally-modified/upstream-deleted skills, updating changed skills atomically in-place, and printing new-skill hints for monorepos.
+
+**Acceptance criteria:**
+- [x] Filters entries by none / `<source>` / `<source>/<skill>` (erroring on unknown filter), skips `pinned = true` entries unless `--force`, groups by `(repo, ref)`, and skips cloning completely in `--check` mode and when all entries in a group already match `remoteSHA` (verified via a counting `GitRunner` spy).
+- [x] Clones changed `(repo, ref)` groups once, skips locally modified skills (`currentHash != entry.ContentHash`) unless `--force`, resolves empty `subpath` for backfilled entries (warning on 0 or >1 matches), warns without deleting Vault skills if upstream removed a subpath, updates metadata without rewriting when `upstreamHash == currentHash`, and atomically swaps changed skills via `vault.InstallDir`.
+- [x] Prints `note: <N> new skill(s) available in <repo>: <names> (run 'skl add <repo>' to install)` once per cloned repo when upstream contains untracked subpaths (checked against all `lock.toml` entries for `repo`), and saves `lock.toml` deterministically.
+
+**Verification:**
+- [x] Tests pass: `go test -race -v . -run TestUpdate`
+- [x] Full test & vet pass: `go test -race ./... && go vet ./...`
+- [x] Build & CLI check: `go build -o skl . && ./skl update --help`
+
+**Dependencies:** Task 1, Task 2, Task 3, Task 4, Task 5
+
+**Files likely touched:**
+- `cmd_update.go`
+- `cmd_update_test.go`
+- `main.go`
+
+**Estimated scope:** Medium (3 files)
+
+---
+
+### Task 9: Extend `skl tidy` with `lock.toml` backfill
+
+**Description:** Add remote repo URL inference and source-matching helpers to `vault/lock.go`, and extend `cmd_tidy.go` so newly migrated skills and existing non-`local` Vault skills with matching entries in `~/.agents/.skill-lock.json` are recorded/backfilled into `<vault>/lock.toml` with `repo` and `content_hash` (empty `subpath`/`commit`).
+
+**Acceptance criteria:**
+- [x] `SkillLock.InferRepoURL` returns a canonical cloneable Git URL from `sourceUrl` or GitHub `owner/repo` `source` (ignoring `local` or invalid entries), and `SkillLock.MatchesSource` matches both `<owner>` and disambiguated `<owner>--<repo>`.
+- [x] When `skl tidy` migrates a skill with a valid remote `.skill-lock.json` record, it records `repo` and `HashDir(dstDir)` (empty `subpath`/`commit`) in `<vault>/lock.toml`.
+- [x] After migration, `skl tidy` scans `v.ListSkills()` and backfills any non-`local` skill absent from `lock.toml` whose `.skill-lock.json` entry matches `<source>`, persisting `lock.toml` and reporting the backfilled count without touching handwritten `local/*` skills.
+
+**Verification:**
+- [x] Tests pass: `go test -race -v ./vault -run TestInferRepoURL && go test -race -v . -run TestTidy`
+- [x] Full test & vet pass: `go test -race ./... && go vet ./...`
+- [x] Build succeeds: `go build ./...`
+
+**Dependencies:** Task 1
+
+**Files likely touched:**
+- `vault/lock.go`
+- `vault/vault_test.go`
 - `cmd_tidy.go`
 - `cmd_tidy_test.go`
 
@@ -167,87 +251,67 @@ Plan document: [tasks/plan.md](plan.md)
 
 ---
 
-### Checkpoint: After Task 6 (Tidy & Sync E2E)
-- [ ] `go test ./...` 全部通过
-- [ ] 模拟 `npx skills` 二跳结构执行 `skl tidy`，验证全部转为一跳直连 Vault 且 `manifest.toml` 准确更新
+### Checkpoint: After Tasks 8–9 (`skl update` & `skl tidy` Backfill E2E)
+- [x] `go test -race ./...` and `go vet ./...` pass
+- [x] `skl update --check` and unchanged `skl update` execute 0 clones
+- [x] Legacy skills backfilled by `skl tidy` successfully resolve `subpath` and `commit` on their first `skl update`
 
 ---
 
-## Phase 3: Interactive Picker (`pick` + `--local`) & Polish
+## Phase 4: Clean Removal (`skl rm`) & Full Lifecycle Integration
 
-### Task 7: 实现 `--local` Git 根目录定位与 `.git/info/exclude` 维护
+### Task 10: Implement `skl rm` command
 
-**Description:** 在 `linker` 包中实现从当前工作目录向上查找 Git 根目录，以及在 `.git/info/exclude` 中以标记块（如 `# skl:local`）幂等追加/移除 `--local` 挂载的软链路径（非 Git 目录时安全跳过并返回提示）。
+**Description:** Add `HasSkill` and `RemoveSkill` helpers to `manifest.Manifest`, implement `cmd_rm.go`, and register `rm` in `main.go` to validate all `<source>/<skill>` arguments up front, require TTY confirmation or `--yes`/`-y`, remove skills from Vault (pruning empty `<source>` dirs), `lock.toml`, and `manifest.toml`, and reconcile/clean global target symlinks.
 
 **Acceptance criteria:**
-- [ ] 在 Git 仓库子目录中也能准确定位仓库根目录与 `.git/info/exclude`（支持 `.git` 文件/worktree 场景）
-- [ ] 新增 `--local` 软链时写入对应相对路径，取消勾选时精确移除对应行，不破坏用户原有的 exclude 内容
-- [ ] 非 Git 目录时返回可读提示而不报错中断软链创建
+- [x] `manifest.Manifest.HasSkill` and `RemoveSkill` accurately detect and remove a skill ref (plus any alias, cleaning empty alias maps) across all targets without corrupting remaining mounts.
+- [x] `skl rm` validates all positional `<source>/<skill>` args before mutating anything (erroring if any ref is invalid or absent from Vault, `lock.toml`, and `manifest.toml`), prompts `Remove <N> skill(s) from vault and unmount from all targets? [y/N]: ` in interactive mode unless `--yes`/`-y`, and aborts with an error in non-TTY mode without `--yes`.
+- [x] On confirmation, removes `<vault>/<source>/<skill>` (and empty `<vault>/<source>`), deletes the entry from `lock.toml` (only writing `lock.toml` if it existed or changed), updates `manifest.toml`, and reconciles / cleans broken symlinks across configured global targets whose parent directory exists without touching non-symlink real files.
 
 **Verification:**
-- [ ] Tests pass: `go test ./linker/...`
-- [ ] Build succeeds: `go build ./...`
+- [x] Tests pass: `go test -race -v ./manifest -run TestHasAndRemoveSkill && go test -race -v . -run TestRm`
+- [x] Full test & vet pass: `go test -race ./... && go vet ./...`
+- [x] Build & CLI check: `go build -o skl . && ./skl rm --help`
 
-**Dependencies:** Task 4
+**Dependencies:** Task 1, Task 2
 
 **Files likely touched:**
-- `linker/exclude.go`
-- `linker/exclude_test.go`
+- `manifest/manifest.go`
+- `manifest/manifest_test.go`
+- `cmd_rm.go`
+- `cmd_rm_test.go`
+- `main.go`
 
-**Estimated scope:** Small (2 files)
+**Estimated scope:** Medium (5 files)
 
 ---
 
-### Task 8: 实现 `tui` 包（Bubble Tea 交互式选择器）
+### Task 11: Add end-to-end package lifecycle integration tests
 
-**Description:** 使用 Bubble Tea + Lipgloss 实现 `skl pick` 的交互界面：支持目标选择（全局 Agent 列表或 `--local` 项目目录 `.agents/skills` / `.claude/skills`）、按 `source` 分组的树形 Skill 列表、实时搜索过滤、分组全选/反选，以及勾选出现同名冲突时的内联重命名输入。
-
-**Acceptance criteria:**
-- [ ] 支持键盘上下移动、空格勾选单个 Skill、分组一键全选/取消、`/` 触发实时搜索过滤
-- [ ] 勾选两个不同 `source` 下的同名 Skill 时，弹出/内联提示自定义目标软链名（默认预填 `<source>-<skill>`）
-- [ ] 通过无 TTY 的 `tea.Model.Update` 状态机表驱动单元测试覆盖勾选、分组全选、过滤与冲突改名逻辑
-
-**Verification:**
-- [ ] Tests pass: `go test ./tui/...`
-- [ ] Build succeeds: `go build ./...`
-
-**Dependencies:** Task 2, Task 3
-
-**Files likely touched:**
-- `tui/model.go`
-- `tui/view.go`
-- `tui/model_test.go`
-
-**Estimated scope:** Medium (3 files)
-
----
-
-### Task 9: 接入 `skl pick` 子命令与端到端集成测试
-
-**Description:** 实现 `skl pick [--target <name>] [--local]` 子命令，把 `tui` 选择结果接入 `linker.Reconcile`、全局 `manifest.toml` 更新或 `--local` 的 `.git/info/exclude` 维护，并补充覆盖 `init -> tidy -> pick -> sync` 完整闭环的集成测试。
+**Description:** Expand `integration_test.go` with a full offline lifecycle test using local temp Git repositories covering `init` → `add` (single-skill, monorepo, `--target`, tag auto-pin) → `pick` → local edit dirty-skip on `update` → `update --check` → `update --force` → `tidy` backfill from `.skill-lock.json` + subsequent `update` → `rm --yes` verifying clean global target directories.
 
 **Acceptance criteria:**
-- [ ] `skl pick` 选定全局 target 并确认后，同步目标目录软链并写回 `manifest.toml`
-- [ ] `skl pick --target claude` 直接跳过目标选择进入 Skill 列表
-- [ ] `skl pick --local` 挂载到项目 `.agents/skills` 或 `.claude/skills`，不修改全局 `manifest.toml`，并同步更新 `.git/info/exclude`
-- [ ] 端到端集成测试通过 `go test -race ./...`
+- [x] End-to-end test exercises the complete `init` → `add` → `pick`/`--target` → `update --check` → dirty-skip `update` → `update --force` → `tidy` backfill + `update` → `rm --yes` lifecycle strictly offline using local temp Git repositories.
+- [x] Verifies zero `.git` directories inside Vault, deterministic `lock.toml`/`manifest.toml` contents, intact 1-hop symlinks after in-place `update`, preserved local skills on upstream deletion, and zero dangling symlinks in global agent target directories after `rm --yes`.
 
 **Verification:**
-- [ ] Tests pass: `go test -race ./...`
-- [ ] Lint/Vet pass: `go vet ./...`
-- [ ] Build succeeds: `go build -o skl .`
+- [x] Tests pass: `go test -race -v . -run TestFullLifecycle`
+- [x] Full suite & vet pass: `go test -race ./... && go vet ./...`
+- [x] Final binary builds cleanly: `go build -o skl . && ./skl --help`
 
-**Dependencies:** Task 5, Task 6, Task 7, Task 8
+**Dependencies:** Task 7, Task 8, Task 9, Task 10
 
 **Files likely touched:**
-- `cmd_pick.go`
 - `integration_test.go`
 
-**Estimated scope:** Small (2 files)
+**Estimated scope:** Small (1 file)
 
 ---
 
-### Checkpoint: MVP Complete
-- [ ] `go test -race ./...` 与 `go vet ./...` 全部通过
-- [ ] `go build .` 生成单二进制无警告
-- [ ] 在本机实际目录验证 Claude / Agents / Codex / Pi / Gemini 一跳软链加载正常
+### Checkpoint: Complete (After Tasks 10–11)
+- [x] `go test -race ./...` passes offline with zero race warnings
+- [x] `go vet ./...` reports zero issues
+- [x] `go build -o skl .` produces a single binary and `./skl --help` lists `init`, `tidy`, `pick`, `sync`, `add`, `update`, `rm`
+- [x] Zero new third-party dependencies added to `go.mod`
+- [x] All 7 Success Criteria from `SPEC-package-management.md` satisfied
