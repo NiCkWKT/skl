@@ -10,6 +10,7 @@ import (
 	"github.com/nickwkt/skl/config"
 	"github.com/nickwkt/skl/linker"
 	"github.com/nickwkt/skl/manifest"
+	"github.com/nickwkt/skl/vault"
 	"github.com/spf13/cobra"
 )
 
@@ -42,40 +43,13 @@ func runSync(out io.Writer, opts *appOptions) error {
 			continue
 		}
 
-		targetDir, err := cfg.ResolvedTargetPath(name)
+		ok, err := reconcileTarget(out, cfg, v, m, name)
 		if err != nil {
 			return err
 		}
-
-		parentOK, err := config.ParentExists(targetDir)
-		if err != nil {
-			return fmt.Errorf("checking target %q: %w", name, err)
+		if ok {
+			reconciled[name] = true
 		}
-		if !parentOK {
-			fmt.Fprintf(out, "skip %-8s (parent directory %s does not exist)\n", name, filepath.Dir(targetDir))
-			continue
-		}
-
-		entries, err := m.Targets[name].ResolvedEntries()
-		if err != nil {
-			return fmt.Errorf("target %q: %w", name, err)
-		}
-
-		mounts := make([]linker.Mount, 0, len(entries))
-		for _, e := range entries {
-			mounts = append(mounts, linker.Mount{
-				LinkName:   e.LinkName,
-				TargetPath: v.SkillPath(e.SkillRef),
-			})
-		}
-
-		rep, err := linker.Reconcile(targetDir, v.Root, mounts)
-		if err != nil {
-			return fmt.Errorf("reconciling target %q: %w", name, err)
-		}
-		reconciled[name] = true
-
-		printReconcileSummary(out, name, rep)
 	}
 
 	// Clean dangling symlinks in configured targets not explicitly listed in manifest.
@@ -97,6 +71,42 @@ func runSync(out io.Writer, opts *appOptions) error {
 	}
 
 	return nil
+}
+
+func reconcileTarget(out io.Writer, cfg *config.Config, v *vault.Vault, m *manifest.Manifest, name string) (bool, error) {
+	targetDir, err := cfg.ResolvedTargetPath(name)
+	if err != nil {
+		return false, err
+	}
+
+	parentOK, err := config.ParentExists(targetDir)
+	if err != nil {
+		return false, fmt.Errorf("checking target %q: %w", name, err)
+	}
+	if !parentOK {
+		fmt.Fprintf(out, "skip %-8s (parent directory %s does not exist)\n", name, filepath.Dir(targetDir))
+		return false, nil
+	}
+
+	entries, err := m.Targets[name].ResolvedEntries()
+	if err != nil {
+		return false, fmt.Errorf("target %q: %w", name, err)
+	}
+
+	mounts := make([]linker.Mount, 0, len(entries))
+	for _, e := range entries {
+		mounts = append(mounts, linker.Mount{
+			LinkName:   e.LinkName,
+			TargetPath: v.SkillPath(e.SkillRef),
+		})
+	}
+
+	rep, err := linker.Reconcile(targetDir, v.Root, mounts)
+	if err != nil {
+		return false, fmt.Errorf("reconciling target %q: %w", name, err)
+	}
+	printReconcileSummary(out, name, rep)
+	return true, nil
 }
 
 func printReconcileSummary(out io.Writer, targetName string, rep *linker.Report) {
