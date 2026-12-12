@@ -57,6 +57,8 @@ func newRootCmd() *cobra.Command {
 		newTidyCmd(opts),
 		newPickCmd(opts),
 		newSyncCmd(opts),
+		newAddCmd(opts),
+		newUpdateCmd(opts),
 	)
 
 	return root
