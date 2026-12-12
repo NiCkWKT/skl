@@ -60,6 +60,11 @@ func (v *Vault) ManifestPath() string {
 	return filepath.Join(v.Root, "manifest.toml")
 }
 
+// LockPath returns the absolute path to <vault>/lock.toml.
+func (v *Vault) LockPath() string {
+	return filepath.Join(v.Root, LockFileName)
+}
+
 // SkillPath returns the absolute path to a skill referenced by "<source>/<name>".
 func (v *Vault) SkillPath(ref string) string {
 	return filepath.Join(v.Root, filepath.FromSlash(ref))
