@@ -571,3 +571,78 @@ func TestRemoveSkillPrunesEmptySourceOnly(t *testing.T) {
 		t.Fatalf("vault root must never be removed: %v", err)
 	}
 }
+
+func TestInferRepoURLAndMatchesSource(t *testing.T) {
+	lockPath := filepath.Join(t.TempDir(), ".skill-lock.json")
+	lockJSON := `{
+  "version": 3,
+  "skills": {
+    "spec": { "source": "addyosmani/agent-skills" },
+    "plan": { "source": "addyosmani/agent-skills", "sourceUrl": "https://github.com/addyosmani/agent-skills" },
+    "gitlab-sk": { "source": "acme/kit", "sourceUrl": "https://gitlab.com/acme/kit.git" },
+    "gitlab-sub": { "sourceUrl": "https://gitlab.com/group/subgroup/kit.git" },
+    "ssh-sk": { "source": "git@github.com:org/repo.git" },
+    "file-sk": { "source": "addyosmani/agent-skills", "sourceUrl": "file:///tmp/local-mirror" },
+    "cred-sk": { "sourceUrl": "https://oauth2:secret@gitlab.com/acme/kit.git" },
+    "ssh-flag": { "sourceUrl": "git@-oProxyCommand=id:acme/kit.git" },
+    "local-sk": { "source": "/Users/me/custom", "sourceType": "local" },
+    "bad-single": { "source": "onlyowner" },
+    "bad-flag": { "sourceUrl": "--upload-pack=evil" }
+  }
+}`
+	if err := os.WriteFile(lockPath, []byte(lockJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := LoadLock(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	urlTests := []struct {
+		skill string
+		want  string
+	}{
+		{"spec", "https://github.com/addyosmani/agent-skills.git"},
+		{"plan", "https://github.com/addyosmani/agent-skills.git"},
+		{"gitlab-sk", "https://gitlab.com/acme/kit.git"},
+		{"gitlab-sub", "https://gitlab.com/group/subgroup/kit.git"},
+		{"ssh-sk", "git@github.com:org/repo.git"},
+		{"file-sk", "file:///tmp/local-mirror"},
+		{"cred-sk", ""},
+		{"ssh-flag", ""},
+		{"local-sk", ""},
+		{"bad-single", ""},
+		{"bad-flag", ""},
+		{"unknown", ""},
+	}
+	for _, tt := range urlTests {
+		if got := lock.InferRepoURL(tt.skill); got != tt.want {
+			t.Errorf("InferRepoURL(%q) = %q, want %q", tt.skill, got, tt.want)
+		}
+	}
+
+	matchTests := []struct {
+		skill  string
+		source string
+		want   bool
+	}{
+		{"spec", "addyosmani", true},
+		{"spec", "addyosmani--agent-skills", true},
+		{"spec", "other-owner", false},
+		{"spec", "local", false},
+		{"file-sk", "addyosmani", true},
+		{"file-sk", "addyosmani--agent-skills", true},
+		{"gitlab-sub", "subgroup", true},
+		{"gitlab-sub", "subgroup--kit", true},
+		{"gitlab-sub", "group", false},
+		{"cred-sk", "acme", false},
+		{"ssh-flag", "acme", false},
+		{"local-sk", "local", false},
+		{"unknown", "addyosmani", false},
+	}
+	for _, tt := range matchTests {
+		if got := lock.MatchesSource(tt.skill, tt.source); got != tt.want {
+			t.Errorf("MatchesSource(%q, %q) = %v, want %v", tt.skill, tt.source, got, tt.want)
+		}
+	}
+}

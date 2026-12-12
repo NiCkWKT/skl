@@ -32,13 +32,18 @@ func newTidyCmd(opts *appOptions) *cobra.Command {
 	return cmd
 }
 
-func runTidy(in io.Reader, out io.Writer, opts *appOptions, fromFlag string) error {
+func runTidy(in io.Reader, out io.Writer, opts *appOptions, fromFlag string) (retErr error) {
 	_, cfg, v, err := openWorkspace(opts)
 	if err != nil {
 		return err
 	}
 
 	m, err := manifest.Load(v.ManifestPath())
+	if err != nil {
+		return err
+	}
+
+	lf, err := vault.LoadLockFile(v.LockPath())
 	if err != nil {
 		return err
 	}
@@ -74,6 +79,16 @@ func runTidy(in io.Reader, out io.Writer, opts *appOptions, fromFlag string) err
 
 	migratedCount := 0
 	flattenedCount := 0
+	backfilledCount := 0
+	lockChanged := false
+	defer func() {
+		if !lockChanged {
+			return
+		}
+		if saveErr := vault.SaveLockFile(v.LockPath(), lf); saveErr != nil {
+			retErr = errors.Join(retErr, saveErr)
+		}
+	}()
 
 	entries, err := os.ReadDir(scanDir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -149,6 +164,21 @@ func runTidy(in io.Reader, out io.Writer, opts *appOptions, fromFlag string) err
 			return err
 		}
 
+		// Record remote upstream metadata in lock.toml when .skill-lock.json provides a valid repo URL.
+		if res.Skill.Source != vault.DefaultLocalSource {
+			if repoURL := lock.InferRepoURL(name); repoURL != "" {
+				contentHash, hashErr := vault.HashDir(res.Skill.Path)
+				if hashErr != nil {
+					return fmt.Errorf("hashing migrated skill %s: %w", res.Skill.Ref, hashErr)
+				}
+				lf.Skills[res.Skill.Ref] = vault.LockedSkill{
+					Repo:        repoURL,
+					ContentHash: contentHash,
+				}
+				lockChanged = true
+			}
+		}
+
 		extra := ""
 		if res.StrippedGit {
 			extra = " (stripped nested .git)"
@@ -171,6 +201,46 @@ func runTidy(in io.Reader, out io.Writer, opts *appOptions, fromFlag string) err
 		return err
 	}
 
+	// Backfill lock.toml for existing non-local vault skills present in .skill-lock.json.
+	vaultSkills, err := v.ListSkills()
+	if err != nil {
+		return err
+	}
+	for _, sk := range vaultSkills {
+		if sk.Source == vault.DefaultLocalSource {
+			continue
+		}
+		if _, exists := lf.Skills[sk.Ref]; exists {
+			continue
+		}
+		if !lock.MatchesSource(sk.Name, sk.Source) {
+			continue
+		}
+		repoURL := lock.InferRepoURL(sk.Name)
+		if repoURL == "" {
+			continue
+		}
+		contentHash, err := vault.HashDir(sk.Path)
+		if err != nil {
+			return fmt.Errorf("hashing vault skill %s: %w", sk.Ref, err)
+		}
+		lf.Skills[sk.Ref] = vault.LockedSkill{
+			Repo:        repoURL,
+			ContentHash: contentHash,
+		}
+		lockChanged = true
+		backfilledCount++
+		fmt.Fprintf(out, "lock %-20s -> %s (backfilled)\n", sk.Ref, repoURL)
+	}
+
+	if lockChanged {
+		if err := vault.SaveLockFile(v.LockPath(), lf); err != nil {
+			lockChanged = false
+			return err
+		}
+		lockChanged = false
+	}
+
 	// Clean all dangling symlinks across all known agent targets.
 	totalBroken := 0
 	for _, tName := range slices.Sorted(maps.Keys(resolvedTargets)) {
@@ -184,8 +254,8 @@ func runTidy(in io.Reader, out io.Writer, opts *appOptions, fromFlag string) err
 		}
 	}
 
-	fmt.Fprintf(out, "\nSummary: %d migrated, %d flattened, %d broken symlink(s) cleaned.\n",
-		migratedCount, flattenedCount, totalBroken)
+	fmt.Fprintf(out, "\nSummary: %d migrated, %d flattened, %d backfilled into lock.toml, %d broken symlink(s) cleaned.\n",
+		migratedCount, flattenedCount, backfilledCount, totalBroken)
 	return nil
 }
 

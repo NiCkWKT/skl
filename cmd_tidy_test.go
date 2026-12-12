@@ -2,13 +2,17 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/nickwkt/skl/config"
 	"github.com/nickwkt/skl/manifest"
+	"github.com/nickwkt/skl/remote"
+	"github.com/nickwkt/skl/vault"
 )
 
 func TestTidyMigratesFlattensAndCleans(t *testing.T) {
@@ -231,5 +235,145 @@ func TestTidyRefusesFromInsideVault(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Join(localSkill, "SKILL.md")); statErr != nil {
 		t.Fatalf("vault skill must remain intact after refused tidy: %v", statErr)
+	}
+}
+
+func TestTidyBackfillsLockfileAndEnablesUpdate(t *testing.T) {
+	ws := setupTestWorkspace(t)
+
+	// Create a real local upstream monorepo so backfilled entries can be updated offline.
+	repoDir, _ := initLocalSkillRepo(t, "agent-skills", map[string]string{
+		"skills/plan/SKILL.md": "# plan v2 upstream\n",
+		"skills/spec/SKILL.md": "# spec v2 upstream\n",
+	})
+	repoURL := "file://" + filepath.ToSlash(repoDir)
+
+	// 1. Existing vault skill addyosmani/plan (already in vault, not yet in lock.toml) -> should be backfilled.
+	existingPlan := filepath.Join(ws.vaultDir, "addyosmani", "plan")
+	if err := os.MkdirAll(existingPlan, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(existingPlan, "SKILL.md"), []byte("# plan v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Existing handwritten local/my-note skill -> must NOT be added to lock.toml.
+	localNote := filepath.Join(ws.vaultDir, "local", "my-note")
+	if err := os.MkdirAll(localNote, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(localNote, "SKILL.md"), []byte("# handwritten\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Newly migrated skill "spec" inside ~/.agents/skills/spec -> should be migrated AND recorded in lock.toml.
+	newSpec := filepath.Join(ws.agentsSkills, "spec")
+	if err := os.MkdirAll(newSpec, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(newSpec, "SKILL.md"), []byte("# spec v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	lockJSON := `{
+  "version": 3,
+  "skills": {
+    "plan": { "source": "addyosmani/agent-skills", "sourceUrl": "` + repoURL + `" },
+    "spec": { "source": "addyosmani/agent-skills", "sourceUrl": "` + repoURL + `" },
+    "my-note": { "source": "addyosmani/agent-skills", "sourceUrl": "` + repoURL + `" }
+  }
+}`
+	if err := os.WriteFile(filepath.Join(ws.home, ".agents", ".skill-lock.json"), []byte(lockJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	if err := runTidy(strings.NewReader(""), &out, ws.opts, ""); err != nil {
+		t.Fatalf("runTidy() error = %v\noutput:\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), "backfilled") {
+		t.Fatalf("expected backfill count reported in tidy output:\n%s", out.String())
+	}
+
+	lf, err := vault.LoadLockFile(filepath.Join(ws.vaultDir, vault.LockFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, hasLocal := lf.Skills["local/my-note"]; hasLocal {
+		t.Fatalf("handwritten local/* skill must never be added to lock.toml")
+	}
+	for _, ref := range []string{"addyosmani/plan", "addyosmani/spec"} {
+		e, ok := lf.Skills[ref]
+		if !ok {
+			t.Fatalf("expected %s in lock.toml, got %+v", ref, lf.Skills)
+		}
+		if e.Repo != repoURL || e.ContentHash == "" || e.Subpath != "" || e.Commit != "" {
+			t.Fatalf("unexpected backfilled entry for %s: %+v", ref, e)
+		}
+	}
+
+	// Now run skl update: both backfilled skills should resolve subpath + commit and update to v2!
+	out.Reset()
+	if err := runUpdate(context.Background(), &out, ws.opts, "", false, false, &remote.ExecGit{}); err != nil {
+		t.Fatalf("runUpdate(after tidy backfill) error = %v\noutput:\n%s", err, out.String())
+	}
+	planData, _ := os.ReadFile(filepath.Join(existingPlan, "SKILL.md"))
+	specData, _ := os.ReadFile(filepath.Join(ws.vaultDir, "addyosmani", "spec", "SKILL.md"))
+	if string(planData) != "# plan v2 upstream\n" || string(specData) != "# spec v2 upstream\n" {
+		t.Fatalf("expected backfilled skills updated to v2, got plan=%q spec=%q", string(planData), string(specData))
+	}
+	lfAfter, err := vault.LoadLockFile(filepath.Join(ws.vaultDir, vault.LockFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lfAfter.Skills["addyosmani/plan"].Subpath != "skills/plan" || lfAfter.Skills["addyosmani/spec"].Subpath != "skills/spec" {
+		t.Fatalf("expected subpaths populated after first update: %+v", lfAfter.Skills)
+	}
+	if lfAfter.Skills["addyosmani/plan"].Commit == "" || lfAfter.Skills["addyosmani/spec"].Commit == "" {
+		t.Fatalf("expected commits populated after first update: %+v", lfAfter.Skills)
+	}
+}
+
+func TestTidyPartialFailurePersistsLockFile(t *testing.T) {
+	ws := setupTestWorkspace(t)
+
+	// Plant two non-local vault skills: aaa-good succeeds backfill, zzz-bad has a FIFO causing HashDir to fail.
+	goodDir := filepath.Join(ws.vaultDir, "addyosmani", "aaa-good")
+	badDir := filepath.Join(ws.vaultDir, "addyosmani", "zzz-bad")
+	for _, d := range []string{goodDir, badDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "SKILL.md"), []byte("# skill\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := syscall.Mkfifo(filepath.Join(badDir, "pipe"), 0o600); err != nil {
+		t.Fatalf("Mkfifo failed: %v", err)
+	}
+
+	lockJSON := `{
+  "version": 3,
+  "skills": {
+    "aaa-good": { "source": "addyosmani/agent-skills" },
+    "zzz-bad":  { "source": "addyosmani/agent-skills" }
+  }
+}`
+	if err := os.WriteFile(filepath.Join(ws.home, ".agents", ".skill-lock.json"), []byte(lockJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	err := runTidy(strings.NewReader(""), &out, ws.opts, "")
+	if err == nil {
+		t.Fatalf("expected error when hashing zzz-bad containing FIFO")
+	}
+
+	lf, loadErr := vault.LoadLockFile(filepath.Join(ws.vaultDir, vault.LockFileName))
+	if loadErr != nil {
+		t.Fatalf("LoadLockFile() error = %v", loadErr)
+	}
+	if _, ok := lf.Skills["addyosmani/aaa-good"]; !ok {
+		t.Fatalf("expected already-backfilled addyosmani/aaa-good persisted in lock.toml on mid-loop failure, got %+v", lf.Skills)
 	}
 }
